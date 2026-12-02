@@ -107,13 +107,20 @@ func main() {
 // ---- the session --------------------------------------------------------------------------
 
 func connectLoop() {
+	// Back off on failure, doubling to 2 min: the device answers HTTP 429 to repeated logins, and a
+	// fixed short retry keeps it limited forever (2026-12-02).
+	wait := 3 * time.Second
 	for {
 		s, err := connect()
 		if err != nil {
-			log.Printf("connect: %v", err)
-			time.Sleep(3 * time.Second)
+			log.Printf("connect: %v (retry in %s)", err, wait)
+			time.Sleep(wait)
+			if wait *= 2; wait > 2*time.Minute {
+				wait = 2 * time.Minute
+			}
 			continue
 		}
+		wait = 3 * time.Second
 		cur.Store(s)
 		<-s.done
 		cur.CompareAndSwap(s, nil)
