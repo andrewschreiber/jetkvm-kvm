@@ -7,7 +7,8 @@
 //
 //	jkvmd -host 192.168.1.198 -password-file ~/.state/secrets/jetkvm-test.txt [-listen 127.0.0.1:8611]
 //
-//	GET  /frame.png[?fresh=1]      the latest frame; fresh=1 waits for one decoded after the request
+//	GET  /frame.png[?fresh=1]      the latest frame; fresh=1 waits for one decoded after the request,
+//	                               and wakes a sleeping host first (wakeHost; -autowake=false to stop)
 //	GET  /state                    connection, frame size and age, the device's getVideoState
 //	POST /key?k=cmd+space          one combo (cmd ctrl alt shift + a key name or one character)
 //	POST /type                     the body as US-layout keystrokes
@@ -55,6 +56,7 @@ var (
 	listen   = flag.String("listen", "127.0.0.1:8611", "HTTP listen address (keep it loopback)")
 	frameDir = flag.String("dir", "", "where frame.png is written (default: a temp dir)")
 	fps      = flag.Float64("fps", 2, "frames per second written to frame.png")
+	autoWake = flag.Bool("autowake", true, "on /frame.png?fresh=1 with no video signal, send wakeHost (USB remote wakeup) and wait up to 25 s")
 )
 
 type session struct {
@@ -586,21 +588,59 @@ func post(h func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
 	}
 }
 
+// videoReady reports the device's getVideoState result.ready (false on any error).
+func videoReady() bool {
+	res, err := rpc("getVideoState", nil)
+	if err != nil {
+		return false
+	}
+	var v struct { // rpc returns the whole JSON-RPC envelope
+		Result struct {
+			Ready bool `json:"ready"`
+		} `json:"result"`
+	}
+	return json.Unmarshal(res, &v) == nil && v.Result.Ready
+}
+
 func hFrame(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("fresh") == "1" {
 		t0 := time.Now()
+		wait := 6 * time.Second
+		// No HDMI signal = the Mac's idle sleep (pmset "Idle Sleep", 2026-12-05). A USB remote wakeup
+		// (wakeHost) wakes it in ~2 s; keys alone do not. Retry it every 5 s within the longer wait.
+		// The first frames after the signal returns can still show the pre-sleep screen, so a woken
+		// request takes only a frame from 1.5 s after the device reports video ready.
+		waking, woke := false, time.Time{}
+		if *autoWake && cur.Load() != nil && !videoReady() {
+			log.Printf("frame: no video signal, sending wakeHost")
+			_, _ = rpc("wakeHost", nil)
+			waking, woke, wait = true, time.Now(), 25*time.Second
+		}
 		if s := cur.Load(); s != nil {
 			s.pli()
 		}
-		deadline := time.Now().Add(6 * time.Second)
+		deadline := time.Now().Add(wait)
 		for {
 			st, err := os.Stat(framePt)
-			if err == nil && st.ModTime().After(t0.Add(300*time.Millisecond)) {
+			if !waking && err == nil && st.ModTime().After(t0.Add(300*time.Millisecond)) {
 				break
 			}
 			if time.Now().After(deadline) {
-				http.Error(w, "no fresh frame in 6 s (video stalled or no signal)", http.StatusGatewayTimeout)
+				http.Error(w, fmt.Sprintf("no fresh frame in %s (video stalled or no signal)", wait), http.StatusGatewayTimeout)
 				return
+			}
+			if waking {
+				if videoReady() {
+					waking, t0 = false, time.Now().Add(1500*time.Millisecond)
+					if s := cur.Load(); s != nil {
+						s.pli()
+					}
+				} else if time.Since(woke) > 5*time.Second {
+					_, _ = rpc("wakeHost", nil)
+					woke = time.Now()
+				}
+				time.Sleep(400 * time.Millisecond)
+				continue
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
