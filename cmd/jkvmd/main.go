@@ -684,10 +684,15 @@ func hClick(_ http.ResponseWriter, r *http.Request) error {
 	if r.URL.Query().Get("button") == "right" {
 		b = 2
 	}
-	if err := abs(x, y, 0); err != nil {
-		return err
+	// A human-like approach: macOS ignores a press that lands at once on some protected controls (the
+	// local-network alert, mes-m6 2026-12-05: a 60/40 ms click failed, this one allowed it).
+	for _, d := range [][2]int{{-300, -200}, {-20, -10}, {0, 0}} {
+		if err := abs(x+d[0], y+d[1], 0); err != nil {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	n := 1
 	if r.URL.Query().Get("double") == "1" {
 		n = 2
@@ -696,7 +701,7 @@ func hClick(_ http.ResponseWriter, r *http.Request) error {
 		if err := abs(x, y, b); err != nil {
 			return err
 		}
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 		if err := abs(x, y, 0); err != nil {
 			return err
 		}
