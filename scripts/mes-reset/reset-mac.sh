@@ -6,7 +6,7 @@
 #   -> Mes license link in Safari -> pkg install -> `mes status`.
 #
 # Walked by hand step by step on mes-m6 (Mac18,5, macOS 27.0 26A425) on 2026-12-06; this script is
-# that sequence. The script as a whole has NOT run end to end yet. Every step waits for its own text
+# that sequence. First end-to-end run 2026-12-06 (with restarts at sa and pkg; fixes in its commit). Every step waits for its own text
 # on a fresh frame (OCR) before it acts, and stops when the text does not come.
 #
 # Needs, on this Mac:
@@ -44,7 +44,12 @@ say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { say "STOP: $*"; exit 1; }
 
 # ---- eyes and hands ----------------------------------------------------------------------------
-frame() { curl -sf -m40 -o "$TMP/f.png" "http://$J/frame.png?fresh=1" || return 1; "$OCR" "$TMP/f.png" 2>/dev/null > "$TMP/f.txt"; }
+# A sleeping display (no_signal): wakeHost fails on this Mac (dwc3 "failed to send remote wakeup": the
+# bus is not suspended) and Escape did not wake it; two Caps Lock taps (net zero) did (2026-12-06).
+capswake() { local i; for i in 1 2; do rpc keyboardReport '{"modifier":0,"keys":[57]}' >/dev/null; sleep 0.1
+             rpc keyboardReport '{"modifier":0,"keys":[]}' >/dev/null; sleep 0.4; done; sleep 4; }
+frame() { curl -sf -m40 -o "$TMP/f.png" "http://$J/frame.png?fresh=1" || { capswake; curl -sf -m40 -o "$TMP/f.png" "http://$J/frame.png?fresh=1"; } || return 1
+          "$OCR" "$TMP/f.png" 2>/dev/null > "$TMP/f.txt"; }
 has()   { grep -qiF -- "$1" "$TMP/f.txt"; }
 # wait_for TEXT [SECONDS]: a fresh frame shows TEXT
 wait_for() { local t=0 max=${2:-60}; until frame && has "$1"; do t=$((t+3)); [ $t -ge "$max" ] && die "no \"$1\" on screen after ${max}s"; sleep 3; done; say "seen: $1"; }
@@ -65,6 +70,13 @@ click_on() {
 }
 # secret FILE PHRASE APP: type FILE only while PHRASE is on a fresh frame and APP owns the menu bar
 secret() { frame || die "no frame"; has "$2" || die "secret refused: no \"$2\""; front "$3" || die "secret refused: $3 not frontmost"; typefile "$1"; key Return; }
+# unlock: the lock screen (display slept) has no app menu at the top left. Click the account, then
+# type the password only while "Enter Password" is on a fresh frame (the first click can miss).
+unlock() { frame || die "no frame"; awk '$2 < 40 && $1 < 400' "$TMP/f.txt" | grep -q . && return 0
+  local i; for i in 1 2 3 4; do curl -sf -m15 -XPOST "http://$J/click?x=960&y=942" >/dev/null; sleep 2; frame || continue
+    if has "Enter Password"; then typefile "$ADMIN_PW_FILE"; key Return; sleep 6; frame
+      awk '$2 < 40 && $1 < 400' "$TMP/f.txt" | grep -q . && { say "unlocked"; return 0; }; die "password typed, still locked"; fi; done
+  die "lock screen: no Enter Password field after 4 clicks"; }
 terminal() { key cmd+space; sleep 1.5; typetxt Terminal; sleep 2.5; key Return; wait_for "$ACCOUNT@" 20; }
 run_in_terminal() { frame; front Terminal || die "Terminal not frontmost"; typetxt "$1"; key Return; }
 rpc() { local body=${2:-'{}'}; curl -sf -m20 -XPOST "http://$J/rpc?method=$1" -d "$body"; }
@@ -83,10 +95,16 @@ ORDER=(erase activate sa desktop wifi license pkg)
 idx() { local i; for i in "${!ORDER[@]}"; do [ "${ORDER[$i]}" = "$1" ] && { echo "$i"; return; }; done; die "no step $1"; }
 FROM_I=$(idx "$FROM")
 step() { [ "$(idx "$1")" -ge "$FROM_I" ]; }
+# VoiceOver off. Its caption panel ("You are currently on ...") is the tell, not the word "VoiceOver".
+# jkvmd's /key?k=cmd+f5 did not reach the Mac on 2026-12-06; the raw report (GUI + F5 0x3E) did.
+vo_off() { local i; for i in 1 2; do frame || return 0; has "You are currently" || has "has keyboard focus" || return 0
+  rpc keyboardReport '{"modifier":8,"keys":[]}' >/dev/null; rpc keyboardReport '{"modifier":8,"keys":[62]}' >/dev/null; sleep 0.15
+  rpc keyboardReport '{"modifier":0,"keys":[]}' >/dev/null; sleep 4; done; frame && has "You are currently" && say "VoiceOver still on"; return 0; }
 # ---- mute: consumer-page Volume Down through jkconsumer (the JetKVM keyboard's volume keys do
 # nothing on macOS). Setup Assistant and VoiceOver must not speak in the room. --------------------
 cc_tunnel() { curl -sf -m3 "http://$CC/state" >/dev/null 2>&1 && return 0
-  ssh -o ExitOnForwardFailure=yes -o ConnectTimeout=8 -fN -L "${CC##*:}:127.0.0.1:8612" "$JKSSH" 2>/dev/null; sleep 1
+  pkill -f "L ${CC##*:}:127.0.0.1:8612" 2>/dev/null; sleep 0.5   # a forward left from before a JetKVM reboot holds the port
+  ssh -o ExitOnForwardFailure=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -fN -L "${CC##*:}:127.0.0.1:8612" "$JKSSH" 2>/dev/null; sleep 1
   curl -sf -m3 "http://$CC/state" >/dev/null 2>&1; }
 mute() { local t=0; until cc_tunnel && curl -sf -m15 -XPOST "http://$CC/press?key=voldown&n=16&gap_ms=300" >/dev/null; do
            t=$((t+5)); [ $t -ge 120 ] && die "mute failed: jkconsumer at $CC (JetKVM /userdata/mes/jkconsumer.log)"; sleep 5; done
@@ -105,6 +123,10 @@ fi
 # ---- 1 erase (Erase Assistant; the admin sheet; two confirmations) ------------------------------
 if step erase; then
   [ "${RESET_CONFIRM:-}" = "erase-$BOX" ] || die "the erase needs RESET_CONFIRM=erase-$BOX"
+  unlock
+  # A Mes box shows Pair Phone as a FLOATING window at screen centre: it hides Erase Assistant's
+  # credentials sheet, which opens there too (2026-12-06: the first scripted run stopped on it).
+  frame; has "Scan with the phone" && click_on "Close"
   terminal
   run_in_terminal "open -a 'Erase Assistant'"
   wait_for "Administrator credentials" 30
@@ -119,8 +141,16 @@ if step activate; then
   wait_for "Activate Mac" 1200
   mute                     # the erase reset the volume; the JetKVM rebooted with the Mac (new tunnel)
   usbnet up
+  up0=$(ssh -o ConnectTimeout=8 "$JKSSH" 'cut -d. -f1 /proc/uptime' 2>/dev/null || echo 0)
   wait_for "Your Mac is activated" 180
   ssh "$JKSSH" 'pkill -TERM jkusbnet' || true   # Setup Assistant is walked OFFLINE
+  # The Mac RESTARTS into Setup Assistant after activation (2026-12-06, ~2 min later), which resets
+  # its volume and reboots the bus-powered JetKVM: wait for that reboot, then mute on the new boot.
+  t=0; while [ $t -lt 300 ]; do sleep 10; t=$((t+10))
+    up=$(ssh -o ConnectTimeout=5 "$JKSSH" 'cut -d. -f1 /proc/uptime' 2>/dev/null || echo "")
+    [ -n "$up" ] && [ "$up" -lt "$up0" ] && { say "the Mac restarted after activation (JetKVM up ${up}s)"; break; }; done
+  [ $t -ge 300 ] && say "no restart seen after activation in 300s"
+  mute
 fi
 
 # ---- 3 Setup Assistant (RigValet's walker, picture gate; 27.0's Wi-Fi re-ask walked here) -------
@@ -132,7 +162,8 @@ if step sa; then
   tr -d '\n' < "$ADMIN_PW_FILE" | "$B" target config --user "$ACCOUNT" --full-name "$FULL_NAME" --region "United States" --password-stdin >/dev/null
   "$B" engine start --profile km --no-net >/dev/null; sleep 3
   for lap in 1 2 3 4 5 6; do
-    "$B" cycle run --from sa --to shell --locate --target-os 27.0 --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
+    loc=--locate; [ $lap = 1 ] && loc=   # from Hello/Language the picture names no page: play, don't locate
+    "$B" cycle run --from sa --to shell $loc --target-os 27.0 --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
     grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome"; break; }
     frame
     if has "Select Your Wi-Fi Network"; then        # 27.0 asks again after Create a Mac Account
@@ -147,7 +178,7 @@ fi
 
 # ---- 4 desktop ---------------------------------------------------------------------------------
 if step desktop; then
-  key Escape; frame; has "VoiceOver" && key cmd+f5
+  key Escape; vo_off
   wait_for "Get Started" 60; click_on "Get Started"
   wait_for "Finder" 60
   frame; if has "Keyboard Setup Assistant"; then curl -sf -XPOST "http://$J/click?x=960&y=300" >/dev/null; sleep 1; click_on "Quit"; fi
@@ -177,12 +208,13 @@ fi
 if step pkg; then
   terminal
   run_in_terminal "clear; sleep 20; open ~/Downloads/Mes-Hub-*.pkg"
-  sleep 4; frame; has "would like to access files in your Downloads" && click_on "Allow"
+  for i in 1 2 3 4 5 6 7; do sleep 3; frame; has "Install Mes Hub" && break   # Terminal's Downloads prompt can take ~10 s
+    if has "access" && has "Downloads folder"; then click_on "Allow"; break; fi; done
   wait_for "Install Mes Hub" 90; click_on "Continue"
   wait_for "Select a Destination" 20; click_on "Continue"
   wait_for "Standard Install" 20; click_on "Install"
   wait_for "is trying to install" 20; secret "$ADMIN_PW_FILE" "is trying to install" "Installer"
-  wait_for "completed successfully" 300; click_on "Close"
+  wait_for "completed successfully" 300; key Return   # Close is the default button; OCR missed its label
   sleep 2; frame; has "Move to Trash" && click_on "Move to Trash"
   sleep 2; curl -sf -XPOST "http://$J/click?x=450&y=300" >/dev/null; sleep 1
   run_in_terminal "clear; /usr/local/bin/mes status 2>&1 | head -8"
