@@ -1,0 +1,179 @@
+#!/bin/bash
+# reset-mac.sh: erase a Mac through the JetKVM and bring it back to a Mes box, each step checked on screen.
+#
+#   erase -> activate (internet over the JetKVM's USB cable, jkusbnet) -> Setup Assistant offline
+#   (RigValet's walker on the JetKVM door, local account, no Apple Account) -> desktop -> Wi-Fi
+#   -> Mes license link in Safari -> pkg install -> `mes status`.
+#
+# Walked by hand step by step on mes-m6 (Mac18,5, macOS 27.0 26A425) on 2026-12-06; this script is
+# that sequence. The script as a whole has NOT run end to end yet. Every step waits for its own text
+# on a fresh frame (OCR) before it acts, and stops when the text does not come.
+#
+# Needs, on this Mac:
+#   - jkvmd reachable at $J (the Pi's unit through `ssh -L 8611:127.0.0.1:8611 hub-voice`)
+#   - $OCR: an OCR binary printing "x y w h text" in frame px (m6-lab: ~/.cache/ocr)
+#   - $JKSSH: ssh alias of the JetKVM (jkusbnet installed at /userdata/mes/bin/jkusbnet)
+#   - $RV_BIN: rigvalet_headless and rigvalet_jk_engine built (macworknow, --features headless)
+#   - secrets as FILES (never argv): $ADMIN_PW_FILE (the account the walker creates), $WIFI_JSON
+#     ({"ssid","password"}); the license link from $LICENSE_CMD (prints the path of a .link file)
+#
+# Usage: RESET_CONFIRM=erase-<box> reset-mac.sh [--from erase|activate|sa|desktop|wifi|license|pkg]
+# The erase is irreversible: it runs only with RESET_CONFIRM=erase-$BOX.
+set -euo pipefail
+
+BOX=${BOX:-mes-m6}
+J=${J:-127.0.0.1:8611}
+OCR=${OCR:-$HOME/.cache/ocr}
+JKSSH=${JKSSH:-jetkvm-test}
+RV_BIN=${RV_BIN:-$HOME/git/macworknow/rigvalet/src-tauri/target/debug}
+RV_DATA=${RV_DATA:-$HOME/.rigvalet-jk}
+ADMIN_PW_FILE=${ADMIN_PW_FILE:-$HOME/git/brain/.state/secrets/mes-m6-admin-password}
+WIFI_JSON=${WIFI_JSON:-$HOME/git/brain/.state/secrets/wifi.json}
+ACCOUNT=${ACCOUNT:-mestest}
+FULL_NAME=${FULL_NAME:-Mes Test}
+USBNET_IP=${USBNET_IP:-192.168.1.250}   # a free LAN address; jkusbnet refuses one that answers ARP
+LICENSE_CMD=${LICENSE_CMD:-"node $HOME/git/mes/scripts/mes-license.mjs reissue --box $BOX"}
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/reset-mac.XXXXXX"); chmod 700 "$TMP"
+trap 'rm -rf "$TMP"' EXIT     # frames can show the license code and the pairing QR: never kept
+
+FROM=erase; CHECK=
+case "${1:-}" in --from) FROM=$2 ;; --check) CHECK=1 ;; "") ;; *) echo "usage: reset-mac.sh [--from STEP | --check]"; exit 2 ;; esac
+say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { say "STOP: $*"; exit 1; }
+
+# ---- eyes and hands ----------------------------------------------------------------------------
+frame() { curl -sf -m40 -o "$TMP/f.png" "http://$J/frame.png?fresh=1" || return 1; "$OCR" "$TMP/f.png" 2>/dev/null > "$TMP/f.txt"; }
+has()   { grep -qiF -- "$1" "$TMP/f.txt"; }
+# wait_for TEXT [SECONDS]: a fresh frame shows TEXT
+wait_for() { local t=0 max=${2:-60}; until frame && has "$1"; do t=$((t+3)); [ $t -ge "$max" ] && die "no \"$1\" on screen after ${max}s"; sleep 3; done; say "seen: $1"; }
+front()  { awk '$2 < 40 && $1 < 260 {print}' "$TMP/f.txt" | grep -qi -- "$1"; }
+key()    { curl -sf -m10 -XPOST "http://$J/key?k=$(printf %s "$1" | sed 's/+/%2B/g')" >/dev/null; sleep 0.3; }
+typetxt(){ printf %s "$1" | curl -sf -m60 -XPOST --data-binary @- "http://$J/type" >/dev/null; }
+typefile(){ tr -d '\n' < "$1" | curl -sf -m60 -XPOST --data-binary @- "http://$J/type" >/dev/null; }   # never logged
+# click_on TEXT: click the centre of the LOWEST line that reads exactly TEXT (buttons sit low)
+click_on() {
+  frame || die "no frame"
+  local xy; xy=$(awk -v t="$1" '{x=$1;y=$2;w=$3;h=$4;$1=$2=$3=$4="";s=substr($0,5)} tolower(s)==tolower(t) && y>=by {by=y; c=int(x+w/2)" "int(y+h/2)} END{print c}' "$TMP/f.txt")
+  if [ -z "$xy" ]; then   # the pointer drawn over a label hides it from OCR: move it away, read again
+    rpc absMouseReport '{"x":200,"y":32000,"buttons":0}' >/dev/null || true; sleep 1; frame || die "no frame"
+    xy=$(awk -v t="$1" '{x=$1;y=$2;w=$3;h=$4;$1=$2=$3=$4="";s=substr($0,5)} tolower(s)==tolower(t) && y>=by {by=y; c=int(x+w/2)" "int(y+h/2)} END{print c}' "$TMP/f.txt")
+  fi
+  [ -n "$xy" ] || die "no \"$1\" to click"
+  curl -sf -m15 -XPOST "http://$J/click?x=${xy% *}&y=${xy#* }" >/dev/null; say "clicked: $1"; sleep 1.5
+}
+# secret FILE PHRASE APP: type FILE only while PHRASE is on a fresh frame and APP owns the menu bar
+secret() { frame || die "no frame"; has "$2" || die "secret refused: no \"$2\""; front "$3" || die "secret refused: $3 not frontmost"; typefile "$1"; key Return; }
+terminal() { key cmd+space; sleep 1.5; typetxt Terminal; sleep 2.5; key Return; wait_for "$ACCOUNT@" 20; }
+run_in_terminal() { frame; front Terminal || die "Terminal not frontmost"; typetxt "$1"; key Return; }
+rpc() { local body=${2:-'{}'}; curl -sf -m20 -XPOST "http://$J/rpc?method=$1" -d "$body"; }
+usbnet() { # up|down
+  if [ "$1" = up ]; then
+    rpc setUsbDevices '{"devices":{"absolute_mouse":true,"relative_mouse":false,"keyboard":true,"mass_storage":true,"serial_console":false,"audio":false}}' >/dev/null; sleep 4
+    ssh "$JKSSH" "cd /tmp && (setsid /userdata/mes/bin/jkusbnet up -client $USBNET_IP > /tmp/jkusbnet.log 2>&1 &); sleep 15; cat /tmp/jkusbnet.log" | grep -q 'REQUEST -> ACK' || die "jkusbnet: the Mac took no lease"
+    say "usb network up ($USBNET_IP, proxy ARP)"
+  else
+    ssh "$JKSSH" 'pkill -TERM jkusbnet; sleep 4' || true
+    rpc setUsbDevices '{"devices":{"absolute_mouse":true,"relative_mouse":true,"keyboard":true,"mass_storage":true,"serial_console":true,"audio":true}}' >/dev/null
+    say "usb network down, USB devices restored"
+  fi
+}
+ORDER=(erase activate sa desktop wifi license pkg)
+idx() { local i; for i in "${!ORDER[@]}"; do [ "${ORDER[$i]}" = "$1" ] && { echo "$i"; return; }; done; die "no step $1"; }
+FROM_I=$(idx "$FROM")
+step() { [ "$(idx "$1")" -ge "$FROM_I" ]; }
+
+curl -sf -m5 "http://$J/state" | grep -q '"connected":true' || die "jkvmd at $J is not connected to the JetKVM"
+if [ -n "$CHECK" ]; then   # read-only: one fresh frame, what it shows, nothing typed or clicked
+  frame || die "no fresh frame"
+  say "frame ok: $(wc -l < "$TMP/f.txt") OCR lines; menu bar: $(awk '$2 < 40 && $1 < 400 {$1=$2=$3=$4=""; print}' "$TMP/f.txt" | tr -s ' ' | head -1)"
+  ssh -o ConnectTimeout=5 "$JKSSH" 'test -x /userdata/mes/bin/jkusbnet && echo jkusbnet installed; cat /sys/class/udc/*/state' | while read -r l; do say "jetkvm: $l"; done
+  for f in "$RV_BIN/rigvalet_headless" "$RV_BIN/rigvalet_jk_engine" "$ADMIN_PW_FILE" "$WIFI_JSON" "$OCR"; do [ -e "$f" ] && say "have: $f" || say "MISSING: $f"; done
+  exit 0
+fi
+
+# ---- 1 erase (Erase Assistant; the admin sheet; two confirmations) ------------------------------
+if step erase; then
+  [ "${RESET_CONFIRM:-}" = "erase-$BOX" ] || die "the erase needs RESET_CONFIRM=erase-$BOX"
+  terminal
+  run_in_terminal "open -a 'Erase Assistant'"
+  wait_for "Administrator credentials" 30
+  secret "$ADMIN_PW_FILE" "Administrator credentials" "Erase"
+  wait_for "Erase All Content" 30; click_on "Continue"
+  wait_for "You are about to erase" 20; click_on "Erase All Content & Settings"
+  say "erasing (the JetKVM is bus-powered from the Mac: it may reboot once)"
+fi
+
+# ---- 2 activate (internet over the USB cable; no Wi-Fi password in Recovery) --------------------
+if step activate; then
+  wait_for "Activate Mac" 1200
+  usbnet up
+  wait_for "Your Mac is activated" 180
+  ssh "$JKSSH" 'pkill -TERM jkusbnet' || true   # Setup Assistant is walked OFFLINE
+fi
+
+# ---- 3 Setup Assistant (RigValet's walker, picture gate; 27.0's Wi-Fi re-ask walked here) -------
+if step sa; then
+  export RIGVALET_DOOR=jetkvm RIGVALET_JK=$J RIGVALET_DATA_DIR=$RV_DATA RIGVALET_ENGINE=$RV_BIN/rigvalet_jk_engine
+  B=$RV_BIN/rigvalet_headless; mkdir -p "$RV_DATA"; chmod 700 "$RV_DATA"
+  (nohup "$B" serve --no-boot > "$RV_DATA/serve.log" 2>&1 &); sleep 3
+  tr -d '\n' < "$ADMIN_PW_FILE" | "$B" target config --user "$ACCOUNT" --full-name "$FULL_NAME" --region "United States" --password-stdin >/dev/null
+  "$B" engine start --profile km --no-net >/dev/null; sleep 3
+  for lap in 1 2 3 4 5 6; do
+    "$B" cycle run --from sa --to shell --locate --target-os 27.0 --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
+    grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome"; break; }
+    frame
+    if has "Select Your Wi-Fi Network"; then        # 27.0 asks again after Create a Mac Account
+      click_on "Other Network Options"; wait_for "How Do You Connect" 20
+      click_on "My computer does not connect to the internet"; click_on "Continue"
+      wait_for "connected to the Internet" 20; click_on "Continue"
+    fi
+    sleep 6
+  done
+  "$B" engine stop >/dev/null || true; pkill -f "rigvalet_headless serve --no-boot" || true
+fi
+
+# ---- 4 desktop ---------------------------------------------------------------------------------
+if step desktop; then
+  key Escape; frame; has "VoiceOver" && key cmd+f5
+  wait_for "Get Started" 60; click_on "Get Started"
+  wait_for "Finder" 60
+  frame; if has "Keyboard Setup Assistant"; then curl -sf -XPOST "http://$J/click?x=960&y=300" >/dev/null; sleep 1; click_on "Quit"; fi
+fi
+
+# ---- 5 Wi-Fi (its password typed only at the hidden prompt) -------------------------------------
+if step wifi; then
+  terminal
+  node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1]));require("fs").writeFileSync(process.argv[2],j.password,{mode:0o600})' "$WIFI_JSON" "$TMP/wifi.pw"
+  SSID=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).ssid)' "$WIFI_JSON")
+  run_in_terminal "clear; W=\$(networksetup -listallhardwareports | awk '/Wi-Fi/{getline; print \$2}'); read -rs 'P?Wi-Fi password: '; echo; networksetup -setairportnetwork \$W '$SSID' \"\$P\"; unset P; sleep 8; echo WIFI=\$(ipconfig getifaddr \$W)"
+  sleep 2; secret "$TMP/wifi.pw" "Wi-Fi password:" "Terminal"; rm -f "$TMP/wifi.pw"
+  wait_for "WIFI=1" 60
+fi
+
+# ---- 6 license link (Safari; the link is typed from its file, never printed) ---------------------
+if step license; then
+  LINK=$($LICENSE_CMD 2>&1 | grep -o '/[^ ]*\.link' | tail -1); [ -f "$LINK" ] || die "no license link file"
+  key cmd+space; sleep 1.5; typetxt Safari; sleep 2; key Return; sleep 5
+  frame; front Safari || die "Safari not frontmost"
+  key cmd+l; typefile "$LINK"; key Return
+  sleep 8; frame; has "allow downloads" && click_on "Allow"
+  wait_for "Mes Hub is downloading" 60
+fi
+
+# ---- 7 pkg ---------------------------------------------------------------------------------------
+if step pkg; then
+  terminal
+  run_in_terminal "clear; sleep 20; open ~/Downloads/Mes-Hub-*.pkg"
+  sleep 4; frame; has "would like to access files in your Downloads" && click_on "Allow"
+  wait_for "Install Mes Hub" 90; click_on "Continue"
+  wait_for "Select a Destination" 20; click_on "Continue"
+  wait_for "Standard Install" 20; click_on "Install"
+  wait_for "is trying to install" 20; secret "$ADMIN_PW_FILE" "is trying to install" "Installer"
+  wait_for "completed successfully" 300; click_on "Close"
+  sleep 2; frame; has "Move to Trash" && click_on "Move to Trash"
+  sleep 2; curl -sf -XPOST "http://$J/click?x=450&y=300" >/dev/null; sleep 1
+  run_in_terminal "clear; /usr/local/bin/mes status 2>&1 | head -8"
+  wait_for "running (as $ACCOUNT" 60
+  usbnet down
+  say "done: $BOX is a Mes box (hub running); pair the phone from the Pair Phone window"
+fi
