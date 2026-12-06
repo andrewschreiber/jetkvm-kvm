@@ -1,0 +1,11 @@
+#!/bin/sh
+# jkconsumer boot hook: real volume keys (consumer page) for the host Mac, so RigValet's mute lands.
+# RkLunch.sh runs /userdata/init.d/S??* in the foreground before jetkvm_app: return at once.
+# serve waits for the app's gadget and re-adds its function whenever the app reconfigures it.
+# Needs the relative mouse OFF in the app (setUsbDevices relative_mouse:false, persisted): f_hid has
+# 4 minors and the JetKVM's 4 HID functions use them all.
+# Remove: rm /userdata/init.d/S06jkconsumer; /userdata/mes/bin/jkconsumer down
+[ "$1" = start ] || exit 0
+[ -x /userdata/mes/bin/jkconsumer ] || exit 0
+( setsid /userdata/mes/bin/jkconsumer serve >> /userdata/mes/jkconsumer.log 2>&1 & )
+exit 0

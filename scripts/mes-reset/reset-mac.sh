@@ -12,7 +12,8 @@
 # Needs, on this Mac:
 #   - jkvmd reachable at $J (the Pi's unit through `ssh -L 8611:127.0.0.1:8611 hub-voice`)
 #   - $OCR: an OCR binary printing "x y w h text" in frame px (m6-lab: ~/.cache/ocr)
-#   - $JKSSH: ssh alias of the JetKVM (jkusbnet installed at /userdata/mes/bin/jkusbnet)
+#   - $JKSSH: ssh alias of the JetKVM (jkusbnet and jkconsumer in /userdata/mes/bin, the boot hook
+#     /userdata/init.d/S06jkconsumer, the relative mouse off: jkconsumer takes its HID minor)
 #   - $RV_BIN: rigvalet_headless and rigvalet_jk_engine built (macworknow, --features headless)
 #   - secrets as FILES (never argv): $ADMIN_PW_FILE (the account the walker creates), $WIFI_JSON
 #     ({"ssid","password"}); the license link from $LICENSE_CMD (prints the path of a .link file)
@@ -32,6 +33,7 @@ WIFI_JSON=${WIFI_JSON:-$HOME/git/brain/.state/secrets/wifi.json}
 ACCOUNT=${ACCOUNT:-mestest}
 FULL_NAME=${FULL_NAME:-Mes Test}
 USBNET_IP=${USBNET_IP:-192.168.1.250}   # a free LAN address; jkusbnet refuses one that answers ARP
+CC=${CC:-127.0.0.1:8612}               # jkconsumer (volume keys) through an ssh tunnel to the JetKVM
 LICENSE_CMD=${LICENSE_CMD:-"node $HOME/git/mes/scripts/mes-license.mjs reissue --box $BOX"}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/reset-mac.XXXXXX"); chmod 700 "$TMP"
 trap 'rm -rf "$TMP"' EXIT     # frames can show the license code and the pairing QR: never kept
@@ -73,7 +75,7 @@ usbnet() { # up|down
     say "usb network up ($USBNET_IP, proxy ARP)"
   else
     ssh "$JKSSH" 'pkill -TERM jkusbnet; sleep 4' || true
-    rpc setUsbDevices '{"devices":{"absolute_mouse":true,"relative_mouse":true,"keyboard":true,"mass_storage":true,"serial_console":true,"audio":true}}' >/dev/null
+    rpc setUsbDevices '{"devices":{"absolute_mouse":true,"relative_mouse":false,"keyboard":true,"mass_storage":true,"serial_console":true,"audio":true}}' >/dev/null
     say "usb network down, USB devices restored"
   fi
 }
@@ -81,12 +83,21 @@ ORDER=(erase activate sa desktop wifi license pkg)
 idx() { local i; for i in "${!ORDER[@]}"; do [ "${ORDER[$i]}" = "$1" ] && { echo "$i"; return; }; done; die "no step $1"; }
 FROM_I=$(idx "$FROM")
 step() { [ "$(idx "$1")" -ge "$FROM_I" ]; }
+# ---- mute: consumer-page Volume Down through jkconsumer (the JetKVM keyboard's volume keys do
+# nothing on macOS). Setup Assistant and VoiceOver must not speak in the room. --------------------
+cc_tunnel() { curl -sf -m3 "http://$CC/state" >/dev/null 2>&1 && return 0
+  ssh -o ExitOnForwardFailure=yes -o ConnectTimeout=8 -fN -L "${CC##*:}:127.0.0.1:8612" "$JKSSH" 2>/dev/null; sleep 1
+  curl -sf -m3 "http://$CC/state" >/dev/null 2>&1; }
+mute() { local t=0; until cc_tunnel && curl -sf -m15 -XPOST "http://$CC/press?key=voldown&n=16&gap_ms=300" >/dev/null; do
+           t=$((t+5)); [ $t -ge 120 ] && die "mute failed: jkconsumer at $CC (JetKVM /userdata/mes/jkconsumer.log)"; sleep 5; done
+         say "muted (16 consumer Volume Down)"; }
 
 curl -sf -m5 "http://$J/state" | grep -q '"connected":true' || die "jkvmd at $J is not connected to the JetKVM"
 if [ -n "$CHECK" ]; then   # read-only: one fresh frame, what it shows, nothing typed or clicked
   frame || die "no fresh frame"
   say "frame ok: $(wc -l < "$TMP/f.txt") OCR lines; menu bar: $(awk '$2 < 40 && $1 < 400 {$1=$2=$3=$4=""; print}' "$TMP/f.txt" | tr -s ' ' | head -1)"
   ssh -o ConnectTimeout=5 "$JKSSH" 'test -x /userdata/mes/bin/jkusbnet && echo jkusbnet installed; cat /sys/class/udc/*/state' | while read -r l; do say "jetkvm: $l"; done
+  cc_tunnel && say "jkconsumer: $(curl -sf -m3 "http://$CC/state")" || say "MISSING: jkconsumer at $CC (boot hook S06jkconsumer?)"
   for f in "$RV_BIN/rigvalet_headless" "$RV_BIN/rigvalet_jk_engine" "$ADMIN_PW_FILE" "$WIFI_JSON" "$OCR"; do [ -e "$f" ] && say "have: $f" || say "MISSING: $f"; done
   exit 0
 fi
@@ -106,6 +117,7 @@ fi
 # ---- 2 activate (internet over the USB cable; no Wi-Fi password in Recovery) --------------------
 if step activate; then
   wait_for "Activate Mac" 1200
+  mute                     # the erase reset the volume; the JetKVM rebooted with the Mac (new tunnel)
   usbnet up
   wait_for "Your Mac is activated" 180
   ssh "$JKSSH" 'pkill -TERM jkusbnet' || true   # Setup Assistant is walked OFFLINE
@@ -113,7 +125,8 @@ fi
 
 # ---- 3 Setup Assistant (RigValet's walker, picture gate; 27.0's Wi-Fi re-ask walked here) -------
 if step sa; then
-  export RIGVALET_DOOR=jetkvm RIGVALET_JK=$J RIGVALET_DATA_DIR=$RV_DATA RIGVALET_ENGINE=$RV_BIN/rigvalet_jk_engine
+  mute                     # again before the first spoken page (the walker's bring-up mutes too)
+  export RIGVALET_DOOR=jetkvm RIGVALET_JK=$J RIGVALET_JK_CC=$CC RIGVALET_DATA_DIR=$RV_DATA RIGVALET_ENGINE=$RV_BIN/rigvalet_jk_engine
   B=$RV_BIN/rigvalet_headless; mkdir -p "$RV_DATA"; chmod 700 "$RV_DATA"
   (nohup "$B" serve --no-boot > "$RV_DATA/serve.log" 2>&1 &); sleep 3
   tr -d '\n' < "$ADMIN_PW_FILE" | "$B" target config --user "$ACCOUNT" --full-name "$FULL_NAME" --region "United States" --password-stdin >/dev/null

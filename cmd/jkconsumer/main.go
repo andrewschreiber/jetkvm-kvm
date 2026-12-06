@@ -1,0 +1,314 @@
+// jkconsumer: real volume keys for the host Mac through the JetKVM.
+//
+// RigValet's walker mutes the target first (16 Volume Down taps), so Setup Assistant and VoiceOver
+// do not speak in the room. The JetKVM keyboard sends those as KEYBOARD-page usages (0x81), and
+// macOS ignores them from this device: on mes-m6 (macOS 27.0, 2026-12-06) three of them left
+// `output volume:71`. macOS takes volume from the CONSUMER page (0xE9/0xEA/0xE2), and the JetKVM
+// has no consumer-control function. This tool adds one (its own HID function, one IN endpoint),
+// keeps it linked when the JetKVM app reconfigures the gadget, and presses keys on request:
+//
+//	jkconsumer serve [-listen 127.0.0.1:8612]   # foreground; reach it with ssh -L from the helper
+//	  POST /press?key=voldown|volup|mute[&n=16&gap_ms=300]  -> "ok pressed N"
+//	  GET  /state                                           -> linked, device, UDC state
+//	jkconsumer press voldown [n]                # one-shot on the device
+//	jkconsumer down                             # remove the function
+//
+// Boot: /userdata/init.d/S06jkconsumer starts `serve` in the background, so it survives the
+// JetKVM's reboots (it is bus-powered from the Mac and reboots when the Mac restarts).
+//
+//	GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -o jkconsumer ./cmd/jkconsumer
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	gadget = "/sys/kernel/config/usb_gadget/jetkvm"
+	fn     = "hid.consumer"
+)
+
+// One 16-bit usage, no report ID: press = [lo hi], release = [0 0].
+var reportDesc = []byte{
+	0x05, 0x0C, // Usage Page (Consumer)
+	0x09, 0x01, // Usage (Consumer Control)
+	0xA1, 0x01, // Collection (Application)
+	0x15, 0x00, //   Logical Minimum (0)
+	0x26, 0xFF, 0x03, //   Logical Maximum (0x3FF)
+	0x19, 0x00, //   Usage Minimum (0)
+	0x2A, 0xFF, 0x03, //   Usage Maximum (0x3FF)
+	0x75, 0x10, //   Report Size (16)
+	0x95, 0x01, //   Report Count (1)
+	0x81, 0x00, //   Input (Data, Array, Absolute)
+	0xC0, // End Collection
+}
+
+var usages = map[string]uint16{"mute": 0xE2, "volup": 0xE9, "voldown": 0xEA}
+
+var mu sync.Mutex // one writer, one (re)link at a time
+
+func write(p, v string) error { return os.WriteFile(p, []byte(v), 0644) }
+func read(p string) string    { b, _ := os.ReadFile(p); return strings.TrimSpace(string(b)) }
+
+func configDir() (string, error) {
+	m, _ := filepath.Glob(filepath.Join(gadget, "configs", "*.*"))
+	if len(m) == 0 {
+		return "", errors.New("no gadget config")
+	}
+	return m[0], nil
+}
+
+func linked() bool {
+	c, err := configDir()
+	if err != nil {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(c, fn))
+	return err == nil
+}
+
+func udcName() string {
+	if u := read(filepath.Join(gadget, "UDC")); u != "" {
+		return u
+	}
+	m, _ := filepath.Glob("/sys/class/udc/*")
+	if len(m) == 0 {
+		return ""
+	}
+	return filepath.Base(m[0])
+}
+
+func rebind() error {
+	udc := udcName()
+	if udc == "" {
+		return errors.New("no UDC")
+	}
+	// Unbind, and SEE it unbound: binding a still-bound gadget is EBUSY (seen 2026-12-06 at serve start).
+	for i := 0; i < 10 && read(filepath.Join(gadget, "UDC")) != ""; i++ {
+		_ = write(filepath.Join(gadget, "UDC"), "\n")
+		time.Sleep(200 * time.Millisecond)
+	}
+	var err error
+	for i := 0; i < 6; i++ {
+		time.Sleep(300 * time.Millisecond)
+		if err = write(filepath.Join(gadget, "UDC"), udc); err == nil {
+			return nil
+		}
+		// EBUSY while the gadget reads bound: the JetKVM app saw the unbind and bound it again
+		// itself (about 1 in 2 tries on 2026-12-06), with every linked function, ours included.
+		if read(filepath.Join(gadget, "UDC")) == udc {
+			return nil
+		}
+	}
+	return err
+}
+
+func link() error {
+	f := filepath.Join(gadget, "functions", fn)
+	if _, err := configDir(); err != nil {
+		return errors.New("the JetKVM app has not built its gadget yet (boot): waiting")
+	}
+	if _, err := os.Stat(f); err != nil {
+		if err := os.Mkdir(f, 0755); err != nil {
+			// f_hid has 4 minors (HIDG_MINORS) and the JetKVM uses all 4. The relative mouse
+			// (hid.usb2) is the one the walker never uses: with it OFF in the app (setUsbDevices
+			// relative_mouse:false) its folder is unlinked and the app does not touch it
+			// (config_tx.go DisableGadgetItemConfig), so removing the folder frees a minor.
+			// Turning the relative mouse back on needs `jkconsumer down` first.
+			c, _ := configDir()
+			if _, lerr := os.Lstat(filepath.Join(c, "hid.usb2")); lerr == nil {
+				return fmt.Errorf("mkdir %s: %v; all 4 HID minors in use and the relative mouse is on: turn it off (setUsbDevices relative_mouse:false)", f, err)
+			}
+			if rerr := os.Remove(filepath.Join(gadget, "functions", "hid.usb2")); rerr != nil {
+				return fmt.Errorf("mkdir %s: %v; freeing hid.usb2 failed: %v", f, err, rerr)
+			}
+			log.Printf("freed the relative mouse's HID minor (hid.usb2 removed; the app recreates it only when relative_mouse is turned on)")
+			if err := os.Mkdir(f, 0755); err != nil {
+				return fmt.Errorf("mkdir %s: %w", f, err)
+			}
+		}
+		for k, v := range map[string]string{"protocol": "0", "subclass": "0", "report_length": "2", "no_out_endpoint": "1"} {
+			if err := write(filepath.Join(f, k), v); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(f, "report_desc"), reportDesc, 0644); err != nil {
+			return fmt.Errorf("report_desc: %w", err)
+		}
+	}
+	c, err := configDir()
+	if err != nil {
+		return err
+	}
+	if !linked() {
+		if err := os.Symlink(f, filepath.Join(c, fn)); err != nil {
+			return fmt.Errorf("link: %w", err)
+		}
+	}
+	if err := rebind(); err != nil {
+		// Never leave the gadget unbound: the keyboard and mouse go with it.
+		_ = os.Remove(filepath.Join(c, fn))
+		if err2 := rebind(); err2 != nil {
+			return fmt.Errorf("bind with %s: %v; rebinding without it ALSO failed: %v (reboot the JetKVM)", fn, err, err2)
+		}
+		return fmt.Errorf("bind with %s failed (%v): removed, keyboard and mouse rebound (no endpoint left? turn off audio or serial)", fn, err)
+	}
+	return nil
+}
+
+func unlink() error {
+	if c, err := configDir(); err == nil && linked() {
+		if err := os.Remove(filepath.Join(c, fn)); err != nil {
+			return err
+		}
+		if err := rebind(); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(filepath.Join(gadget, "functions", fn))
+	return nil
+}
+
+// device finds the /dev/hidgN of our function from its major:minor.
+func device() (string, error) {
+	mm := read(filepath.Join(gadget, "functions", fn, "dev"))
+	parts := strings.Split(mm, ":")
+	if len(parts) != 2 {
+		return "", errors.New("function has no device yet")
+	}
+	return "/dev/hidg" + parts[1], nil
+}
+
+func press(key string, n int, gap time.Duration) (int, error) {
+	u, ok := usages[key]
+	if !ok {
+		return 0, fmt.Errorf("unknown key %q (voldown, volup, mute)", key)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !linked() {
+		if err := link(); err != nil {
+			return 0, err
+		}
+		time.Sleep(1500 * time.Millisecond) // the host enumerates the new interface
+	}
+	if s := read("/sys/class/udc/" + udcName() + "/state"); s != "configured" {
+		return 0, fmt.Errorf("host has not configured the gadget (udc state %q)", s)
+	}
+	dev, err := device()
+	if err != nil {
+		return 0, err
+	}
+	f, err := os.OpenFile(dev, os.O_WRONLY, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	done := 0
+	for i := 0; i < n; i++ {
+		if _, err := f.Write([]byte{byte(u), byte(u >> 8)}); err != nil {
+			return done, fmt.Errorf("press %d: %w", i+1, err)
+		}
+		time.Sleep(40 * time.Millisecond)
+		if _, err := f.Write([]byte{0, 0}); err != nil {
+			return done, fmt.Errorf("release %d: %w", i+1, err)
+		}
+		done++
+		if i < n-1 {
+			time.Sleep(gap)
+		}
+	}
+	return done, nil
+}
+
+func serve(addr string) {
+	mu.Lock()
+	if err := link(); err != nil {
+		log.Printf("link: %v", err)
+	}
+	mu.Unlock()
+	go func() { // watchdog: the JetKVM app drops unknown functions when it reconfigures the gadget
+		for range time.Tick(5 * time.Second) {
+			mu.Lock()
+			if !linked() {
+				log.Printf("watchdog: %s removed (app reconfigured the gadget); re-adding", fn)
+				if err := link(); err != nil {
+					log.Printf("watchdog: %v", err)
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+	http.HandleFunc("/press", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST", http.StatusMethodNotAllowed)
+			return
+		}
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		if n <= 0 {
+			n = 1
+		}
+		if n > 32 {
+			n = 32
+		}
+		gap, _ := strconv.Atoi(r.URL.Query().Get("gap_ms"))
+		if gap <= 0 {
+			gap = 300
+		}
+		k := r.URL.Query().Get("key")
+		got, err := press(k, n, time.Duration(gap)*time.Millisecond)
+		if err != nil {
+			log.Printf("press %s x%d: %d then %v", k, n, got, err)
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		fmt.Fprintf(w, "ok pressed %d\n", got)
+	})
+	http.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
+		dev, _ := device()
+		fmt.Fprintf(w, "{\"linked\":%v,\"device\":%q,\"udc\":%q}\n", linked(), dev, read("/sys/class/udc/"+udcName()+"/state"))
+	})
+	log.Printf("serving %s", addr)
+	log.Fatal(http.ListenAndServe(addr, nil))
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: jkconsumer serve [-listen addr] | press voldown|volup|mute [n] | down")
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ExitOnError)
+		addr := fs.String("listen", "127.0.0.1:8612", "HTTP address (loopback: reach it with ssh -L)")
+		_ = fs.Parse(os.Args[2:])
+		serve(*addr)
+	case "press":
+		n := 1
+		if len(os.Args) > 3 {
+			n, _ = strconv.Atoi(os.Args[3])
+		}
+		got, err := press(os.Args[2], n, 300*time.Millisecond)
+		if err != nil {
+			log.Fatalf("press: %d then %v", got, err)
+		}
+		fmt.Printf("ok pressed %d\n", got)
+	case "down":
+		if err := unlink(); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		os.Exit(2)
+	}
+}
