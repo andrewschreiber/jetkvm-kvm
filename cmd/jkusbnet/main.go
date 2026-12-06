@@ -125,11 +125,38 @@ func rebind() error {
 		udc = filepath.Base(m[0])
 	}
 	_ = write(filepath.Join(gadget, "UDC"), "\n")
-	time.Sleep(300 * time.Millisecond)
-	return write(filepath.Join(gadget, "UDC"), udc)
+	// The bind can fail ENODEV for a moment after the unbind (2026-12-06, `down`): retry.
+	var err error
+	for i := 0; i < 6; i++ {
+		time.Sleep(300 * time.Millisecond)
+		if err = write(filepath.Join(gadget, "UDC"), udc); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// crowded names the gadget functions that leave no endpoints for ncm on this UDC: with all six
+// of the app's USB devices on, ncm failed to bind ("cdc_network: can't bind, err -19") and the
+// gadget stayed unbound, keyboard and mouse included, until ncm was removed (2026-12-06).
+func crowded() []string {
+	c, err := configDir()
+	if err != nil {
+		return nil
+	}
+	var on []string
+	for _, f := range []string{"uac1.usb0", "acm.usb0", "hid.usb2"} {
+		if _, err := os.Lstat(filepath.Join(c, f)); err == nil {
+			on = append(on, f)
+		}
+	}
+	return on
 }
 
 func addFunction() error {
+	if on := crowded(); len(on) > 0 {
+		return fmt.Errorf("no USB endpoints left for ncm while %v are on: turn off audio, serial_console and relative_mouse first (RPC setUsbDevices)", on)
+	}
 	f := filepath.Join(gadget, "functions", fn)
 	if _, err := os.Stat(f); err != nil {
 		if err := os.Mkdir(f, 0755); err != nil {
@@ -148,7 +175,15 @@ func addFunction() error {
 			return fmt.Errorf("link %s: %w", fn, err)
 		}
 	}
-	return rebind()
+	if err := rebind(); err != nil {
+		// Never leave the gadget unbound: that takes the keyboard and mouse with it.
+		_ = os.Remove(filepath.Join(c, fn))
+		if err2 := rebind(); err2 != nil {
+			return fmt.Errorf("bind with ncm: %v; and rebinding without it ALSO failed: %v (reboot the JetKVM)", err, err2)
+		}
+		return fmt.Errorf("bind with ncm failed (%v); ncm removed, keyboard and mouse rebound", err)
+	}
+	return nil
 }
 
 func removeFunction() error {
