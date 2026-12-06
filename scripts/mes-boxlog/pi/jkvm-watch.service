@@ -1,0 +1,6 @@
+[Unit]
+Description=jkvm-watch: log test JetKVM (192.168.1.198) reachability (ping, TCP 80, ARP)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/jkvm-watch.sh

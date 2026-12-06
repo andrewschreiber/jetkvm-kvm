@@ -1,0 +1,8 @@
+#!/bin/sh
+# boxlog boot hook. RkLunch.sh runs /userdata/init.d/S??* in the foreground during boot, before it
+# starts jetkvm_app, so this returns at once (boxlog.sh boot backgrounds the logger itself).
+# Remove: /userdata/boxlog/boxlog.sh remove
+[ "$1" = start ] || exit 0
+[ -x /userdata/boxlog/boxlog.sh ] || exit 0
+/userdata/boxlog/boxlog.sh boot
+exit 0
