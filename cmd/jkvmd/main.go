@@ -80,6 +80,18 @@ var (
 )
 
 func main() {
+	// Launched as jkvmd.app (the macOS Local Network grant needs a signed bundle launched in the GUI
+	// session, which passes no arguments): take the flags from ~/Library/Application Support/jkvmd/args.
+	if len(os.Args) == 1 {
+		if home, err := os.UserHomeDir(); err == nil {
+			if b, err := os.ReadFile(filepath.Join(home, "Library", "Application Support", "jkvmd", "args")); err == nil {
+				os.Args = append(os.Args, strings.Fields(string(b))...)
+			}
+		}
+		if _, err := exec.LookPath("ffmpeg"); err != nil { // an app's PATH has no Homebrew
+			os.Setenv("PATH", "/opt/homebrew/bin:/usr/local/bin:"+os.Getenv("PATH"))
+		}
+	}
 	flag.Parse()
 	if *host == "" {
 		log.Fatal("jkvmd: -host is required")
