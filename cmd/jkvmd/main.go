@@ -18,7 +18,7 @@
 //	POST /scroll?dy=N              wheel steps (negative = up)
 //	POST /rpc?method=M             the body is the JSON params; prints the device's response
 //
-// Needs ffmpeg on PATH. Binds loopback only: anything local can drive the target.
+// Needs ffmpeg on PATH (an app launch adds Homebrew). Binds loopback only: anything local can drive the target.
 package main
 
 import (

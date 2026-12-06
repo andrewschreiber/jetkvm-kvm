@@ -10,7 +10,8 @@
 # on a fresh frame (OCR) before it acts, and stops when the text does not come.
 #
 # Needs, on this Mac:
-#   - jkvmd reachable at $J (the Pi's unit through `ssh -L 8611:127.0.0.1:8611 hub-voice`)
+#   - jkvmd at $J: implair's launchd job com.brain.jkvmd (signed jkvmd.app with a Local Network grant,
+#     jetkvm-kvm scripts/jkvmd-mac/bundle.sh); the Pi's old unit is only a fallback
 #   - $OCR: an OCR binary printing "x y w h text" in frame px (m6-lab: ~/.cache/ocr)
 #   - $JKSSH: ssh alias of the JetKVM (jkusbnet and jkconsumer in /userdata/mes/bin, the boot hook
 #     /userdata/init.d/S06jkconsumer, the relative mouse off: jkconsumer takes its HID minor)
@@ -46,7 +47,10 @@ die() { say "STOP: $*"; exit 1; }
 # ---- eyes and hands ----------------------------------------------------------------------------
 # A sleeping display (no_signal): wakeHost fails on this Mac (dwc3 "failed to send remote wakeup": the
 # bus is not suspended) and Escape did not wake it; two Caps Lock taps (net zero) did (2026-12-06).
-capswake() { local i; for i in 1 2; do rpc keyboardReport '{"modifier":0,"keys":[57]}' >/dev/null; sleep 0.1
+# From FULL sleep keys do nothing (Caps Lock LED stays dark) and wakeHost fails; one consumer Volume Down
+# through jkconsumer woke it (2026-12-06) and never unmutes. Try that first, then the Caps Lock taps.
+capswake() { cc_tunnel 2>/dev/null && curl -sf -m10 -XPOST "http://$CC/press?key=voldown&n=1" >/dev/null && sleep 6 && return 0
+             local i; for i in 1 2; do rpc keyboardReport '{"modifier":0,"keys":[57]}' >/dev/null; sleep 0.1
              rpc keyboardReport '{"modifier":0,"keys":[]}' >/dev/null; sleep 0.4; done; sleep 4; }
 frame() { curl -sf -m40 -o "$TMP/f.png" "http://$J/frame.png?fresh=1" || { capswake; curl -sf -m40 -o "$TMP/f.png" "http://$J/frame.png?fresh=1"; } || return 1
           "$OCR" "$TMP/f.png" 2>/dev/null > "$TMP/f.txt"; }
