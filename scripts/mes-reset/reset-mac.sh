@@ -45,10 +45,12 @@ say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { say "STOP: $*"; exit 1; }
 
 # ---- eyes and hands ----------------------------------------------------------------------------
-# A sleeping display (no_signal): wakeHost fails on this Mac (dwc3 "failed to send remote wakeup": the
-# bus is not suspended) and Escape did not wake it; two Caps Lock taps (net zero) did (2026-12-06).
-# From FULL sleep keys do nothing (Caps Lock LED stays dark) and wakeHost fails; one consumer Volume Down
-# through jkconsumer woke it (2026-12-06) and never unmutes. Try that first, then the Caps Lock taps.
+# A sleeping display (no_signal): Escape did not wake it; two Caps Lock taps (net zero) did (2026-12-06).
+# From FULL sleep keys do nothing (Caps Lock LED stays dark). dwc3 "failed to send remote wakeup" prints
+# only when the bus WAS suspended (5.10 source). The stock app's wakeHost writes /dev/hidg3, which
+# jkconsumer holds: jkconsumer sets wakeup_on_write=1 there since 2026-12-07 (before, wakeHost could not
+# wake). The app also rebinds the gadget on a suspended bus, which may clear the host's wakeup enable.
+# Unproven from full sleep; the real fix is the wifi step's no-sleep pmset. Volume Down first, then Caps Lock.
 capswake() { cc_tunnel 2>/dev/null && curl -sf -m10 -XPOST "http://$CC/press?key=voldown&n=1" >/dev/null && sleep 6 && return 0
              local i; for i in 1 2; do rpc keyboardReport '{"modifier":0,"keys":[57]}' >/dev/null; sleep 0.1
              rpc keyboardReport '{"modifier":0,"keys":[]}' >/dev/null; sleep 0.4; done; sleep 4; }

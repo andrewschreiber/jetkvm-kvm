@@ -145,6 +145,11 @@ func link() error {
 		if err := os.WriteFile(filepath.Join(f, "report_desc"), reportDesc, 0644); err != nil {
 			return fmt.Errorf("report_desc: %w", err)
 		}
+		// A write to a suspended bus sends a USB remote wakeup first. Also load-bearing for the stock app:
+		// its wakeHost writes the fixed path /dev/hidg3, which this function holds (2026-12-07 report).
+		if err := write(filepath.Join(f, "wakeup_on_write"), "1"); err != nil {
+			log.Printf("wakeup_on_write: %v (kernel without it: no wake from this function)", err)
+		}
 	}
 	c, err := configDir()
 	if err != nil {
