@@ -50,7 +50,9 @@ die() { say "STOP: $*"; exit 1; }
 # only when the bus WAS suspended (5.10 source). The stock app's wakeHost writes /dev/hidg3, which
 # jkconsumer holds: jkconsumer sets wakeup_on_write=1 there since 2026-12-07 (before, wakeHost could not
 # wake). The app also rebinds the gadget on a suspended bus, which may clear the host's wakeup enable.
-# Unproven from full sleep; the real fix is the wifi step's no-sleep pmset. Volume Down first, then Caps Lock.
+# PROVEN 2026-12-07 after that fix: from full sleep (link_state Suspend, no Caps echo) wakeHost woke the Mac
+# in 2 s to a full wake, though dwc3 still printed "failed to send remote wakeup" (the message is not
+# reliable). The wifi step's no-sleep pmset stays as the first line of defence. Volume Down, then Caps Lock.
 capswake() { cc_tunnel 2>/dev/null && curl -sf -m10 -XPOST "http://$CC/press?key=voldown&n=1" >/dev/null && sleep 6 && return 0
              local i; for i in 1 2; do rpc keyboardReport '{"modifier":0,"keys":[57]}' >/dev/null; sleep 0.1
              rpc keyboardReport '{"modifier":0,"keys":[]}' >/dev/null; sleep 0.4; done; sleep 4; }
