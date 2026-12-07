@@ -191,6 +191,12 @@ fi
 # ---- 5 Wi-Fi (its password typed only at the hidden prompt) -------------------------------------
 if step wifi; then
   terminal
+  # Never full sleep. In full sleep the Mac ignores every JetKVM input (dwc3 "failed to send remote
+  # wakeup"; keys, wakeHost and jkconsumer all failed 2026-12-07) and only the power button woke it.
+  # The erase resets pmset; with sleep off a key wakes the dark display in ~2 s (measured 2026-12-07).
+  run_in_terminal "clear; sudo pmset -a sleep 0 displaysleep 10 womp 1 autorestart 1; sudo pmset -a disablesleep 1; echo PMSET=\$?"
+  sleep 2; secret "$ADMIN_PW_FILE" "Password:" "Terminal"
+  wait_for "PMSET=0" 30
   node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1]));require("fs").writeFileSync(process.argv[2],j.password,{mode:0o600})' "$WIFI_JSON" "$TMP/wifi.pw"
   SSID=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).ssid)' "$WIFI_JSON")
   run_in_terminal "clear; W=\$(networksetup -listallhardwareports | awk '/Wi-Fi/{getline; print \$2}'); read -rs 'P?Wi-Fi password: '; echo; networksetup -setairportnetwork \$W '$SSID' \"\$P\"; unset P; sleep 8; echo WIFI=\$(ipconfig getifaddr \$W)"
