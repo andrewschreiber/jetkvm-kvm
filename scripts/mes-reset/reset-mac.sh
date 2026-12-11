@@ -19,7 +19,7 @@
 #   - secrets as FILES (never argv): $ADMIN_PW_FILE (the account the walker creates), $WIFI_JSON
 #     ({"ssid","password"}); the license link from $LICENSE_CMD (prints the path of a .link file)
 #
-# Usage: RESET_CONFIRM=erase-<box> reset-mac.sh [--from erase|activate|sa|desktop|wifi|license|pkg]
+# Usage: RESET_CONFIRM=erase-<box> [UNTIL=<step>] reset-mac.sh [--from erase|activate|sa|desktop|wifi|license|pkg]
 # The erase is irreversible: it runs only with RESET_CONFIRM=erase-$BOX.
 set -euo pipefail
 
@@ -102,7 +102,8 @@ usbnet() { # up|down
 ORDER=(erase activate sa desktop wifi license pkg)
 idx() { local i; for i in "${!ORDER[@]}"; do [ "${ORDER[$i]}" = "$1" ] && { echo "$i"; return; }; done; die "no step $1"; }
 FROM_I=$(idx "$FROM")
-step() { [ "$(idx "$1")" -ge "$FROM_I" ]; }
+UNTIL_I=$(idx "${UNTIL:-pkg}")   # UNTIL=wifi: a clean Mac with Wi-Fi and no Mes (a BoldOS test box)
+step() { local i; i=$(idx "$1"); [ "$i" -ge "$FROM_I" ] && [ "$i" -le "$UNTIL_I" ]; }
 # VoiceOver off. Its caption panel ("You are currently on ...") is the tell, not the word "VoiceOver".
 # jkvmd's /key?k=cmd+f5 did not reach the Mac on 2026-12-06; the raw report (GUI + F5 0x3E) did.
 vo_off() { local i; for i in 1 2; do frame || return 0; has "You are currently" || has "has keyboard focus" || return 0
