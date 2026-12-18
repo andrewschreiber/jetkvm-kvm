@@ -12,6 +12,7 @@
 # USB internet saturates the JetKVM's CPU near 50 Mbit/s: good for a shell and a BoldOS install,
 # not for macOS downloads.
 set -uo pipefail
+# pidof/killall match the process name: pkill -f matches the ssh shell whose command line names jkusbnet and kills it; busybox pgrep -x does not match it at all.
 
 J=${J:-127.0.0.1:8611}
 JKSSH=${JKSSH:-jetkvm-test}
@@ -20,8 +21,10 @@ LEASE_WAIT=${LEASE_WAIT:-45}
 
 say() { printf 'jk-net: %s\n' "$*"; }
 rpc() { curl -sf -m20 -XPOST "http://$J/rpc?method=$1" -d "${2:-{\}}"; }
-running() { ssh -o ConnectTimeout=8 "$JKSSH" 'pgrep -f "jkusbnet up" >/dev/null'; }
-answers() { ping -c1 -t2 "$USBNET_IP" >/dev/null 2>&1; }
+running() { ssh -o ConnectTimeout=8 "$JKSSH" 'pidof jkusbnet >/dev/null'; }
+# The Mac answers: a TCP knock on port 22 that connects or is refused (a reset). Not ping: from
+# implair /sbin/ping gets no reply from LAN hosts (not even the JetKVM) while TCP works (2026-12-18).
+answers() { local e; e=$(nc -vz -G3 "$USBNET_IP" 22 2>&1) && return 0; case "$e" in *"Connection refused"*) return 0 ;; esac; return 1; }
 
 case "${1:-}" in
   up|relink)
@@ -30,7 +33,7 @@ case "${1:-}" in
     rpc setUsbDevices '{"devices":{"absolute_mouse":true,"relative_mouse":false,"keyboard":true,"mass_storage":true,"serial_console":false,"audio":false}}' >/dev/null \
       || { say "jkvmd at $J refused setUsbDevices" >&2; exit 3; }
     sleep 4
-    ssh -o ConnectTimeout=8 "$JKSSH" "pkill -TERM -f 'jkusbnet up' 2>/dev/null; sleep 2; cd /tmp && (setsid /userdata/mes/bin/jkusbnet up -client $USBNET_IP > /tmp/jkusbnet.log 2>&1 &)" \
+    ssh -o ConnectTimeout=8 "$JKSSH" "killall -TERM jkusbnet 2>/dev/null; sleep 2; cd /tmp && (setsid /userdata/mes/bin/jkusbnet up -client $USBNET_IP > /tmp/jkusbnet.log 2>&1 &)" \
       || { say "ssh $JKSSH failed" >&2; exit 4; }
     t=0; until answers; do
       t=$((t+3)); if [ $t -ge "$LEASE_WAIT" ]; then
@@ -39,7 +42,7 @@ case "${1:-}" in
       sleep 3; done
     say "up: the Mac answers at $USBNET_IP after ${t}s" ;;
   down)
-    ssh -o ConnectTimeout=8 "$JKSSH" 'pkill -TERM -f "jkusbnet up"; sleep 4' || true
+    ssh -o ConnectTimeout=8 "$JKSSH" 'killall -TERM jkusbnet; sleep 4' || true
     rpc setUsbDevices '{"devices":{"absolute_mouse":true,"relative_mouse":false,"keyboard":true,"mass_storage":true,"serial_console":true,"audio":true}}' >/dev/null || true
     say "down" ;;
   status)
