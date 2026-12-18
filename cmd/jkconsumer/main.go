@@ -294,6 +294,42 @@ func parsePairs(body string) ([][2]byte, error) {
 	return out, nil
 }
 
+// textPairs maps US-layout text to (modifier, usage) pairs, as jkvmd's usage(). '\r' is dropped.
+func textPairs(t string) ([][2]byte, error) {
+	plain := map[rune]byte{'\n': 0x28, '\t': 0x2b, ' ': 0x2c, '-': 0x2d, '=': 0x2e, '[': 0x2f, ']': 0x30,
+		'\\': 0x31, ';': 0x33, '\'': 0x34, '`': 0x35, ',': 0x36, '.': 0x37, '/': 0x38}
+	shifted := map[rune]byte{'!': 0x1e, '@': 0x1f, '#': 0x20, '$': 0x21, '%': 0x22, '^': 0x23, '&': 0x24,
+		'*': 0x25, '(': 0x26, ')': 0x27, '_': 0x2d, '+': 0x2e, '{': 0x2f, '}': 0x30, '|': 0x31, ':': 0x33,
+		'"': 0x34, '~': 0x35, '<': 0x36, '>': 0x37, '?': 0x38}
+	var out [][2]byte
+	for i, r := range t {
+		switch {
+		case r == '\r':
+			continue
+		case r >= 'a' && r <= 'z':
+			out = append(out, [2]byte{0, byte(0x04 + r - 'a')})
+		case r >= 'A' && r <= 'Z':
+			out = append(out, [2]byte{0x02, byte(0x04 + r - 'A')})
+		case r >= '1' && r <= '9':
+			out = append(out, [2]byte{0, byte(0x1e + r - '1')})
+		case r == '0':
+			out = append(out, [2]byte{0, 0x27})
+		default:
+			if u, ok := plain[r]; ok {
+				out = append(out, [2]byte{0, u})
+			} else if u, ok := shifted[r]; ok {
+				out = append(out, [2]byte{0x02, u})
+			} else {
+				return nil, fmt.Errorf("character %d has no US-layout key", i+1) // never the character: it may be a secret
+			}
+		}
+		if len(out) > 4096 {
+			return nil, errors.New("more than 4096 keys")
+		}
+	}
+	return out, nil
+}
+
 func serve(addr string) {
 	mu.Lock()
 	if err := link(); err != nil {
@@ -363,6 +399,34 @@ func serve(addr string) {
 		got, err := typeKeys(pairs, ms("hold_ms", 20), ms("gap_ms", 20))
 		if err != nil {
 			log.Printf("keys: %d of %d then %v", got, len(pairs), err)
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		fmt.Fprintf(w, "ok typed %d\n", got)
+	})
+	// POST /type?enter=1, body text (US layout): the same device-side timing as /keys. Secrets
+	// come here (reset-mac.sh typefile): nothing of the body is ever logged or echoed.
+	http.HandleFunc("/type", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST", http.StatusMethodNotAllowed)
+			return
+		}
+		b, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		pairs, err := textPairs(string(b))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("enter") == "1" {
+			pairs = append(pairs, [2]byte{0, 0x28})
+		}
+		got, err := typeKeys(pairs, 20*time.Millisecond, 20*time.Millisecond)
+		if err != nil {
+			log.Printf("type: %d of %d then %v", got, len(pairs), err)
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}

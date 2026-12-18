@@ -75,8 +75,12 @@ has()   { grep -qiF -- "$1" "$TMP/f.txt"; }
 wait_for() { local t=0 max=${2:-60}; until frame && has "$1"; do t=$((t+3)); [ $t -ge "$max" ] && die "no \"$1\" on screen after ${max}s"; sleep 3; done; say "seen: $1"; }
 front()  { awk '$2 < 40 && $1 < 260 {print}' "$TMP/f.txt" | grep -qi -- "$1"; }
 key()    { curl -sf -m10 -XPOST "http://$J/key?k=$(printf %s "$1" | sed 's/+/%2B/g')" >/dev/null; sleep 0.3; }
-typetxt(){ printf %s "$1" | curl -sf -m60 -XPOST --data-binary @- "http://$J/type" >/dev/null; }
-typefile(){ tr -d '\n' < "$1" | curl -sf -m60 -XPOST --data-binary @- "http://$J/type" >/dev/null; }   # never logged
+# Typing goes to jkconsumer /type: the key timing is kept on the JetKVM, so a late all-up cannot
+# hold a key into macOS key repeat ('tail' -> 'taillllll' through jkvmd /type, 2026-12-17). An
+# unreachable jkconsumer (curl exit 7: nothing sent) falls back to jkvmd; any other failure stops.
+cc_type(){ local rc; curl -sf -m60 -XPOST --data-binary @- "http://$CC/type" >/dev/null; rc=$?; [ $rc = 0 ] && return 0; [ $rc = 7 ] && return 7; die "jkconsumer /type failed (curl $rc)"; }
+typetxt(){ cc_tunnel >/dev/null 2>&1; printf %s "$1" | cc_type || printf %s "$1" | curl -sf -m60 -XPOST --data-binary @- "http://$J/type" >/dev/null; }
+typefile(){ cc_tunnel >/dev/null 2>&1; tr -d '\n' < "$1" | cc_type || tr -d '\n' < "$1" | curl -sf -m60 -XPOST --data-binary @- "http://$J/type" >/dev/null; }   # never logged
 # click_on TEXT: click the centre of the LOWEST line that reads exactly TEXT (buttons sit low)
 click_on() {
   frame || die "no frame"
