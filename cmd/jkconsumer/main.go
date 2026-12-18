@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -236,6 +237,63 @@ func press(key string, n int, gap time.Duration) (int, error) {
 	return done, nil
 }
 
+// keyboardDev is the JetKVM's own boot keyboard (hid.usb0: protocol 1, 8-byte reports, no report ID).
+const keyboardDev = "/dev/hidg0"
+
+// typeKeys writes each (modifier, usage) as a key-down report and then an all-up report, with
+// the timing kept HERE on the device. Over jkvmd each report is its own WebRTC message, and a
+// late all-up leaves the key held long enough for macOS key repeat ('tail' arrived as 'taillllll'
+// on the m6, 2026-12-17). Every pair ends all-up, so the app's own held state is never left down.
+func typeKeys(pairs [][2]byte, hold, gap time.Duration) (int, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	if s := read("/sys/class/udc/" + udcName() + "/state"); s != "configured" {
+		return 0, fmt.Errorf("host has not configured the gadget (udc state %q)", s)
+	}
+	f, err := os.OpenFile(keyboardDev, os.O_WRONLY, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	up := make([]byte, 8)
+	for i, p := range pairs {
+		if _, err := f.Write([]byte{p[0], 0, p[1], 0, 0, 0, 0, 0}); err != nil {
+			return i, fmt.Errorf("key %d down: %w", i+1, err)
+		}
+		time.Sleep(hold)
+		if _, err := f.Write(up); err != nil {
+			return i, fmt.Errorf("key %d up: %w", i+1, err)
+		}
+		time.Sleep(gap)
+	}
+	return len(pairs), nil
+}
+
+// parsePairs reads "mod usage" lines (decimal), one key per line; at most 4096.
+func parsePairs(body string) ([][2]byte, error) {
+	var out [][2]byte
+	for i, l := range strings.Split(strings.TrimSpace(body), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		f := strings.Fields(l)
+		if len(f) != 2 {
+			return nil, fmt.Errorf("line %d: want \"mod usage\"", i+1)
+		}
+		m, err1 := strconv.Atoi(f[0])
+		u, err2 := strconv.Atoi(f[1])
+		if err1 != nil || err2 != nil || m < 0 || m > 255 || u <= 0 || u > 255 {
+			return nil, fmt.Errorf("line %d: not a modifier and a usage", i+1)
+		}
+		out = append(out, [2]byte{byte(m), byte(u)})
+		if len(out) > 4096 {
+			return nil, errors.New("more than 4096 keys")
+		}
+	}
+	return out, nil
+}
+
 func serve(addr string) {
 	mu.Lock()
 	if err := link(); err != nil {
@@ -278,6 +336,37 @@ func serve(addr string) {
 			return
 		}
 		fmt.Fprintf(w, "ok pressed %d\n", got)
+	})
+	// POST /keys?hold_ms=20&gap_ms=20, body "mod usage" per line: typed text, keys never logged.
+	http.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST", http.StatusMethodNotAllowed)
+			return
+		}
+		ms := func(k string, def int) time.Duration {
+			v, err := strconv.Atoi(r.URL.Query().Get(k))
+			if err != nil || v < 5 || v > 500 {
+				v = def
+			}
+			return time.Duration(v) * time.Millisecond
+		}
+		b, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		pairs, err := parsePairs(string(b))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		got, err := typeKeys(pairs, ms("hold_ms", 20), ms("gap_ms", 20))
+		if err != nil {
+			log.Printf("keys: %d of %d then %v", got, len(pairs), err)
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		fmt.Fprintf(w, "ok typed %d\n", got)
 	})
 	http.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
 		dev, _ := device()
