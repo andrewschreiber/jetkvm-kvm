@@ -35,6 +35,18 @@ ACCOUNT=${ACCOUNT:-mestest}
 FULL_NAME=${FULL_NAME:-Mes Test}
 USBNET_IP=${USBNET_IP:-192.168.1.250}   # a free LAN address; jkusbnet refuses one that answers ARP
 CC=${CC:-127.0.0.1:8612}               # jkconsumer (volume keys) through an ssh tunnel to the JetKVM
+TARGET_OS=${TARGET_OS:-27}              # the walker's map: a major version picks macos-<major> (was 27.0 for a 27.2.1 Mac)
+# SHELL_PHASE=1: the walker goes on to its shell phase (Remote Login, power, settings) over jkusbnet:
+# jk-net.sh brings the network up after Setup Assistant, the Mac is at $USBNET_IP, up.sh is served
+# on $HELPER_IP (this Mac's LAN address). BOLDOS=1 (needs SHELL_PHASE=1): the walker then installs
+# BoldOS from $BOLDOS_FEED (default: the walker's own, https://boldos.co/releases/feed.json), the
+# approval passphrase from the file $BOLDOS_PASS_FILE (never argv).
+SHELL_PHASE=${SHELL_PHASE:-0}
+HELPER_IP=${HELPER_IP:-$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1)}
+BOLDOS=${BOLDOS:-0}
+BOLDOS_FEED=${BOLDOS_FEED:-}
+BOLDOS_PASS_FILE=${BOLDOS_PASS_FILE:-$HOME/git/brain/.state/secrets/boldos-m6-approval-passphrase}
+JK_NET=${JK_NET:-$(cd "$(dirname "$0")" && pwd)/jk-net.sh}
 LICENSE_CMD=${LICENSE_CMD:-"node $HOME/git/mes/scripts/mes-license.mjs reissue --box $BOX"}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/reset-mac.XXXXXX"); chmod 700 "$TMP"
 trap 'rm -rf "$TMP"' EXIT     # frames can show the license code and the pairing QR: never kept
@@ -166,14 +178,25 @@ fi
 if step sa; then
   mute                     # again before the first spoken page (the walker's bring-up mutes too)
   export RIGVALET_DOOR=jetkvm RIGVALET_JK=$J RIGVALET_JK_CC=$CC RIGVALET_DATA_DIR=$RV_DATA RIGVALET_ENGINE=$RV_BIN/rigvalet_jk_engine
+  [ "$SHELL_PHASE" = 1 ] && export RIGVALET_JK_NET=$JK_NET J JKSSH USBNET_IP
   B=$RV_BIN/rigvalet_headless; mkdir -p "$RV_DATA"; chmod 700 "$RV_DATA"
   (nohup "$B" serve --no-boot > "$RV_DATA/serve.log" 2>&1 &); sleep 3
   tr -d '\n' < "$ADMIN_PW_FILE" | "$B" target config --user "$ACCOUNT" --full-name "$FULL_NAME" --region "United States" --password-stdin >/dev/null
+  if [ "$SHELL_PHASE" = 1 ]; then
+    [ -n "$HELPER_IP" ] || die "SHELL_PHASE=1: no LAN address for this Mac (HELPER_IP)"
+    "$B" target config --ip "$USBNET_IP" --gw "$HELPER_IP" >/dev/null
+    if [ "$BOLDOS" = 1 ]; then
+      tr -d '\n' < "$BOLDOS_PASS_FILE" | "$B" target config --boldos on ${BOLDOS_FEED:+--boldos-feed "$BOLDOS_FEED"} --boldos-passphrase-stdin >/dev/null
+    else "$B" target config --boldos off >/dev/null; fi
+  fi
   "$B" engine start --profile km --no-net >/dev/null; sleep 3
+  ok_line='\[ok\] sa.play'; [ "$SHELL_PHASE" = 1 ] && ok_line='"outcome":"done"'
   for lap in 1 2 3 4 5 6; do
     loc=--locate; [ $lap = 1 ] && loc=   # from Hello/Language the picture names no page: play, don't locate
-    "$B" cycle run --from sa --to shell $loc --target-os 27.0 --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
-    grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome"; break; }
+    "$B" cycle run --from sa --to shell $loc --target-os "$TARGET_OS" --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
+    grep -q "$ok_line" "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome${SHELL_PHASE/1/, shell phase done}"; break; }
+    # SA is done but the shell phase failed: a new lap from sa would locate nothing. Stop and say so.
+    [ "$SHELL_PHASE" = 1 ] && grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" && die "walker: Setup Assistant done, the shell phase failed ($RV_DATA/reset-sa-$lap.log)"
     frame
     if has "Select Your Wi-Fi Network"; then        # 27.0 asks again after Create a Mac Account
       click_on "Other Network Options"; wait_for "How Do You Connect" 20
