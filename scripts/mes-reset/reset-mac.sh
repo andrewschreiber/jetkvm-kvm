@@ -152,6 +152,8 @@ if step erase; then
   # A Mes box shows Pair Phone as a FLOATING window at screen centre: it hides Erase Assistant's
   # credentials sheet, which opens there too (2026-12-06: the first scripted run stopped on it).
   frame; has "Scan with the phone" && click_on "Close"
+  # RigValet's Setup Complete window floats at screen centre too (2026-12-18: the erase stopped on it).
+  frame; has "This Mac is set up and ready" && click_on "Done"
   terminal
   run_in_terminal "open -a 'Erase Assistant'"
   wait_for "Administrator credentials" 30
