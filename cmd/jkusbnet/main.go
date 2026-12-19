@@ -132,6 +132,13 @@ func rebind() error {
 		if err = write(filepath.Join(gadget, "UDC"), udc); err == nil {
 			return nil
 		}
+		// EBUSY with the gadget bound to this UDC: the JetKVM app bound it again itself between
+		// our unbind and our bind (its USB watcher; "soft-connect without a gadget driver" in
+		// dmesg). Its bind reads the config as it is now, ncm link included, so the gadget is
+		// bound as asked (m6, 2026-12-19: every `up` failed this way and removed ncm).
+		if errors.Is(err, syscall.EBUSY) && read(filepath.Join(gadget, "UDC")) == udc {
+			return nil
+		}
 	}
 	return err
 }
@@ -241,7 +248,9 @@ func lanAddr() (net.IP, net.IPMask, error) {
 	return nil, nil, errors.New("eth0 has no IPv4 address")
 }
 
-func sysctl(k, v string) error { return write("/proc/sys/net/ipv4/"+strings.ReplaceAll(k, ".", "/"), v) }
+func sysctl(k, v string) error {
+	return write("/proc/sys/net/ipv4/"+strings.ReplaceAll(k, ".", "/"), v)
+}
 
 func up(clientS, routerS, dnsS string) error {
 	client := net.ParseIP(clientS).To4()
