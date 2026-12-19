@@ -188,6 +188,9 @@ if step sa; then
   B=$RV_BIN/rigvalet_headless; mkdir -p "$RV_DATA"; chmod 700 "$RV_DATA"
   (nohup "$B" serve --no-boot > "$RV_DATA/serve.log" 2>&1 &); sleep 3
   tr -d '\n' < "$ADMIN_PW_FILE" | "$B" target config --user "$ACCOUNT" --full-name "$FULL_NAME" --region "United States" --password-stdin >/dev/null
+  # SETUP_FILE: a TOML/JSON file with a [setup] table (computer_name, language, ...): the new Mac's
+  # settings, applied as root in the shell phase (step shell.setup). Needs SHELL_PHASE=1.
+  [ -n "${SETUP_FILE:-}" ] && { "$B" target config --file "$SETUP_FILE" >/dev/null || die "target config --file $SETUP_FILE"; }
   if [ "$SHELL_PHASE" = 1 ]; then
     [ -n "$HELPER_IP" ] || die "SHELL_PHASE=1: no LAN address for this Mac (HELPER_IP)"
     "$B" target config --ip "$USBNET_IP" --gw "$HELPER_IP" >/dev/null
