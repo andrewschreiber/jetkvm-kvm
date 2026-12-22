@@ -21,8 +21,13 @@
 #
 # Usage: RESET_CONFIRM=erase-<box> [UNTIL=<step>] reset-mac.sh [--from erase|activate|sa|desktop|wifi|license|pkg]
 # The erase is irreversible: it runs only with RESET_CONFIRM=erase-$BOX.
+# A NEW Mac out of the box (on Hello or Language, never set up): no erase, no activation. Give the Mac a
+# profile (names and paths, no secret) and start at sa, for example:
+#   PROFILE=scripts/mes-reset/boldos-test1.env scripts/mes-reset/reset-mac.sh --from sa
 set -euo pipefail
 
+# PROFILE: a file of KEY=value lines for one Mac, read before the defaults below. No secret in it.
+if [ -n "${PROFILE:-}" ]; then [ -f "$PROFILE" ] || { echo "no profile $PROFILE" >&2; exit 2; }; set -a; . "$PROFILE"; set +a; fi
 BOX=${BOX:-mes-m6}
 J=${J:-127.0.0.1:8611}
 OCR=${OCR:-$HOME/.cache/ocr}
@@ -200,12 +205,16 @@ if step sa; then
   fi
   "$B" engine start --profile km --no-net >/dev/null; sleep 3
   ok_line='\[ok\] sa.play'; [ "$SHELL_PHASE" = 1 ] && ok_line='"outcome":"done"'
+  WALK_FROM=${WALK_FROM:-sa}   # shell: Setup Assistant is done, the Mac is at its desktop
   for lap in 1 2 3 4 5 6; do
-    loc=--locate; [ $lap = 1 ] && loc=   # from Hello/Language the picture names no page: play, don't locate
-    "$B" cycle run --from sa --to shell $loc --target-os "$TARGET_OS" --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
+    # From Hello/Language the picture names no page: play, don't locate. LOCATE=1: resume a Mac that is
+    # already past them (the Hello keys must not go to a later page).
+    loc=--locate; { [ $lap = 1 ] && [ "${LOCATE:-0}" != 1 ]; } || [ "$WALK_FROM" = shell ] && loc=
+    "$B" cycle run --from "$WALK_FROM" --to shell $loc --target-os "$TARGET_OS" --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
     grep -q "$ok_line" "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome${SHELL_PHASE/1/, shell phase done}"; break; }
     # SA is done but the shell phase failed: a new lap from sa would locate nothing. Stop and say so.
     [ "$SHELL_PHASE" = 1 ] && grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" && die "walker: Setup Assistant done, the shell phase failed ($RV_DATA/reset-sa-$lap.log)"
+    [ "$WALK_FROM" = shell ] && die "walker: the shell phase failed ($RV_DATA/reset-sa-$lap.log)"
     frame
     if has "Select Your Wi-Fi Network"; then        # 27.0 asks again after Create a Mac Account
       click_on "Other Network Options"; wait_for "How Do You Connect" 20
@@ -214,19 +223,51 @@ if step sa; then
     fi
     sleep 6
   done
+  walked=0; grep -q "$ok_line" "$RV_DATA/reset-sa-$lap.log" 2>/dev/null && walked=1
   "$B" engine stop >/dev/null || true; pkill -f "rigvalet_headless serve --no-boot" || true
+  [ "$walked" = 1 ] || die "walker: not finished after 6 laps ($RV_DATA/reset-sa-*.log); resume with LOCATE=1 --from sa"
 fi
 
 # ---- 4 desktop ---------------------------------------------------------------------------------
-if step desktop; then
+# With SHELL_PHASE=1 the walker has been here: its shell phase left Setup Assistant, turned VoiceOver
+# off and quit Terminal.
+if step desktop && [ "$SHELL_PHASE" != 1 ]; then
   key Escape; vo_off
   wait_for "Get Started" 60; click_on "Get Started"
   wait_for "Finder" 60
   frame; if has "Keyboard Setup Assistant"; then curl -sf -XPOST "http://$J/click?x=960&y=300" >/dev/null; sleep 1; click_on "Quit"; fi
 fi
 
-# ---- 5 Wi-Fi (its password typed only at the hidden prompt) -------------------------------------
-if step wifi; then
+# ---- 5 Wi-Fi ------------------------------------------------------------------------------------
+# SHELL_PHASE=1: over ssh. jkusbnet is good for a setup, not for a home: its link did not come back
+# after a reboot of the Mac (2026-12-18), so without this step the Mac is lost at its first restart.
+# The sudo password, the SSID and the Wi-Fi password go on ssh's stdin, never in our argv or the log.
+# The marker line: a sudo that asks for nothing leaves its password line unread, and without the marker
+# that line would be taken for the SSID.
+# No pmset here: the walker's up.sh set it, and BoldOS's power module owns it after that.
+tssh() { local a=$1; shift; ssh -i "$RV_DATA/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \
+           -o HostKeyAlias="$BOX" -o UserKnownHostsFile="$RV_DATA/known_hosts" -o StrictHostKeyChecking=accept-new "$ACCOUNT@$a" "$@"; }
+if step wifi && [ "$SHELL_PHASE" = 1 ]; then
+  tssh "$USBNET_IP" true || die "no ssh to $ACCOUNT@$USBNET_IP"
+  out=$({ tr -d '\n' < "$ADMIN_PW_FILE"; printf '\nwifi-follows-7f3c\n'
+          node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1]));process.stdout.write(j.ssid+"\n"+j.password+"\n")' "$WIFI_JSON"
+        } | tssh "$USBNET_IP" 'sudo -k -S -p "" /bin/sh -c '"'"'
+          while IFS= read -r l; do [ "$l" = wifi-follows-7f3c ] && break; done
+          IFS= read -r S; IFS= read -r P
+          W=$(networksetup -listallhardwareports | awk "/Wi-Fi/{getline; print \$2}")
+          networksetup -setairportpower "$W" on
+          i=0; while [ $i -lt 4 ]; do i=$((i+1))
+            networksetup -setairportnetwork "$W" "$S" "$P" 2>&1 | sed "s/^/join: /" | cut -c1-80
+            t=0; while [ $t -lt 15 ]; do A=$(ipconfig getifaddr "$W") && break; sleep 1; t=$((t+1)); done
+            [ -n "$A" ] && break; done
+          echo "WIFI=$A"'"'"'') || die "the Wi-Fi step failed over ssh"
+  WIFI_IP=$(printf '%s\n' "$out" | sed -n 's/^WIFI=//p' | tail -1)
+  [ -n "$WIFI_IP" ] || die "the Mac did not join Wi-Fi: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"
+  # Far side, and over Wi-Fi only: the USB network goes down first (both links are on the same subnet).
+  "$JK_NET" down
+  t=0; until tssh "$WIFI_IP" true 2>/dev/null; do t=$((t+3)); [ $t -ge 60 ] && die "joined Wi-Fi ($WIFI_IP), but no ssh there after 60s"; sleep 3; done
+  say "Wi-Fi: ssh answers at $WIFI_IP ($(tssh "$WIFI_IP" 'scutil --get LocalHostName').local), USB network down"
+elif step wifi; then   # typed in the Mac's Terminal; the password only at the hidden prompt
   terminal
   # Never full sleep. In full sleep the Mac ignores every JetKVM input (dwc3 "failed to send remote
   # wakeup"; keys, wakeHost and jkconsumer all failed 2026-12-07) and only the power button woke it.

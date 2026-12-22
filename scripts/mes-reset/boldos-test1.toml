@@ -1,0 +1,5 @@
+# The new Mac's settings (RigValet `target config --file`), applied as root once ssh is up.
+[setup]
+computer_name = "mes-m6"
+time_zone = "America/New_York"
+celebrate = false   # no Setup Complete window: it hid the Erase Assistant sheet (2026-12-18)
