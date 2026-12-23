@@ -54,7 +54,9 @@ BOLDOS_PASS_FILE=${BOLDOS_PASS_FILE:-$HOME/git/brain/.state/secrets/boldos-m6-ap
 JK_NET=${JK_NET:-$(cd "$(dirname "$0")" && pwd)/jk-net.sh}
 LICENSE_CMD=${LICENSE_CMD:-"node $HOME/git/mes/scripts/mes-license.mjs reissue --box $BOX"}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/reset-mac.XXXXXX"); chmod 700 "$TMP"
-trap 'rm -rf "$TMP"' EXIT     # frames can show the license code and the pairing QR: never kept
+SERVED=
+cleanup() { rm -rf "$TMP"; [ -n "$SERVED" ] || return 0; "$RV_BIN/rigvalet_headless" engine stop >/dev/null 2>&1 || true; pkill -f "^$RV_BIN/rigvalet_headless serve --no-boot" || true; }
+trap cleanup EXIT     # frames can show the license code and the pairing QR: never kept
 
 FROM=erase; CHECK=
 case "${1:-}" in --from) FROM=$2 ;; --check) CHECK=1 ;; "") ;; *) echo "usage: reset-mac.sh [--from STEP | --check]"; exit 2 ;; esac
@@ -97,6 +99,16 @@ click_on() {
   [ -n "$xy" ] || die "no \"$1\" to click"
   curl -sf -m15 -XPOST "http://$J/click?x=${xy% *}&y=${xy#* }" >/dev/null; say "clicked: $1"; sleep 1.5
 }
+# link_steady: jkvmd is connected and gives a fresh frame, 4 times in a row over 15 s; at most 5 min.
+link_steady() { local good=0 end=$(( $(date +%s) + 300 ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    if curl -sf -m5 "http://$J/state" | grep -q '"connected":true' && frame; then good=$((good+1)); [ $good -ge 4 ] && return 0; else good=0; fi
+    sleep 5; done; return 1; }
+# quit_keyboard_setup: its Quit is grey until the window is active: a click on the window's empty middle first.
+quit_keyboard_setup() { local i xy; for i in 1 2 3; do frame || return 0; has "Keyboard Setup Assistant" || return 0
+    curl -sf -m15 -XPOST "http://$J/click?x=960&y=690" >/dev/null || true; sleep 1; frame || return 0
+    xy=$(awk '$5=="Quit" && NF==5 {print int($1+$3/2)" "int($2+$4/2)}' "$TMP/f.txt" | head -1)
+    [ -n "$xy" ] && { curl -sf -m15 -XPOST "http://$J/click?x=${xy% *}&y=${xy#* }" >/dev/null || true; }; sleep 3; done; say "the Keyboard Setup Assistant window may still be open"; }
 # secret FILE PHRASE APP: type FILE only while PHRASE is on a fresh frame and APP owns the menu bar
 secret() { frame || die "no frame"; has "$2" || die "secret refused: no \"$2\""; front "$3" || die "secret refused: $3 not frontmost"; typefile "$1"; key Return; }
 # unlock: the lock screen (display slept) has no app menu at the top left. Click the account, then
@@ -191,6 +203,7 @@ if step sa; then
   export RIGVALET_DOOR=jetkvm RIGVALET_JK=$J RIGVALET_JK_CC=$CC RIGVALET_DATA_DIR=$RV_DATA RIGVALET_ENGINE=$RV_BIN/rigvalet_jk_engine
   [ "$SHELL_PHASE" = 1 ] && export RIGVALET_JK_NET=$JK_NET J JKSSH USBNET_IP
   B=$RV_BIN/rigvalet_headless; mkdir -p "$RV_DATA"; chmod 700 "$RV_DATA"
+  SERVED=1
   (nohup "$B" serve --no-boot > "$RV_DATA/serve.log" 2>&1 &); sleep 3
   tr -d '\n' < "$ADMIN_PW_FILE" | "$B" target config --user "$ACCOUNT" --full-name "$FULL_NAME" --region "United States" --password-stdin >/dev/null
   # SETUP_FILE: a TOML/JSON file with a [setup] table (computer_name, language, ...): the new Mac's
@@ -212,9 +225,18 @@ if step sa; then
     loc=--locate; { [ $lap = 1 ] && [ "${LOCATE:-0}" != 1 ]; } || [ "$WALK_FROM" = shell ] && loc=
     "$B" cycle run --from "$WALK_FROM" --to shell $loc --target-os "$TARGET_OS" --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
     grep -q "$ok_line" "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome${SHELL_PHASE/1/, shell phase done}"; break; }
-    # SA is done but the shell phase failed: a new lap from sa would locate nothing. Stop and say so.
-    [ "$SHELL_PHASE" = 1 ] && grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" && die "walker: Setup Assistant done, the shell phase failed ($RV_DATA/reset-sa-$lap.log)"
-    [ "$WALK_FROM" = shell ] && die "walker: the shell phase failed ($RV_DATA/reset-sa-$lap.log)"
+    # SA is done but the shell phase failed: a new lap from sa would locate nothing, so go on at the desktop.
+    # Seen 2026-12-23: the JetKVM was unreachable for 107 s just after its USB network came up, and the
+    # walker's typing was lost. Wait until the link has been good for 15 s, close the Keyboard Setup
+    # Assistant window about the JetKVM, and try the shell phase again: 2 more times.
+    if [ "$SHELL_PHASE" = 1 ] && { [ "$WALK_FROM" = shell ] || grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log"; }; then
+      WALK_FROM=shell; shell_tries=$((${shell_tries:-0}+1))
+      [ $shell_tries -le 2 ] || die "walker: Setup Assistant done, the shell phase failed 3 times ($RV_DATA/reset-sa-$lap.log)"
+      say "walker: the shell phase failed; waiting for the JetKVM, then try $((shell_tries+1)) of 3"
+      link_steady || die "the JetKVM did not come back in 5 min"
+      quit_keyboard_setup
+      continue
+    fi
     frame
     if has "Select Your Wi-Fi Network"; then        # 27.0 asks again after Create a Mac Account
       click_on "Other Network Options"; wait_for "How Do You Connect" 20
