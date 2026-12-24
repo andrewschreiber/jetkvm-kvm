@@ -8,7 +8,7 @@
 // keeps it linked when the JetKVM app reconfigures the gadget, and presses keys on request:
 //
 //	jkconsumer serve [-listen 127.0.0.1:8612]   # foreground; reach it with ssh -L from the helper
-//	  POST /press?key=voldown|volup|mute[&n=16&gap_ms=300]  -> "ok pressed N"
+//	  POST /press?key=voldown|volup|mute|wake[&n=16&gap_ms=300]  -> "ok pressed N"
 //	  GET  /state                                           -> linked, device, UDC state
 //	jkconsumer press voldown [n]                # one-shot on the device
 //	jkconsumer down                             # remove the function
@@ -39,22 +39,33 @@ const (
 	fn     = "hid.consumer"
 )
 
-// One 16-bit usage, no report ID: press = [lo hi], release = [0 0].
+// One byte, one bit per key: press = the bit, release = 0. Bit 0 is not ours to choose: the stock app's
+// wakeHost (the web UI's wake button) writes 1 then 0 to the fixed path /dev/hidg3, which this function
+// holds. As System Wake Up that also lights the display of a Mac that is awake; the app's own wake
+// function is a vendor usage, which only ends a full sleep.
 var reportDesc = []byte{
 	0x05, 0x0C, // Usage Page (Consumer)
 	0x09, 0x01, // Usage (Consumer Control)
 	0xA1, 0x01, // Collection (Application)
 	0x15, 0x00, //   Logical Minimum (0)
-	0x26, 0xFF, 0x03, //   Logical Maximum (0x3FF)
-	0x19, 0x00, //   Usage Minimum (0)
-	0x2A, 0xFF, 0x03, //   Usage Maximum (0x3FF)
-	0x75, 0x10, //   Report Size (16)
+	0x25, 0x01, //   Logical Maximum (1)
+	0x75, 0x01, //   Report Size (1)
+	0x05, 0x01, //   Usage Page (Generic Desktop)
+	0x09, 0x83, //   Usage (System Wake Up)
 	0x95, 0x01, //   Report Count (1)
-	0x81, 0x00, //   Input (Data, Array, Absolute)
+	0x81, 0x02, //   Input (Data, Variable, Absolute)
+	0x05, 0x0C, //   Usage Page (Consumer)
+	0x09, 0xE2, //   Usage (Mute)
+	0x09, 0xE9, //   Usage (Volume Increment)
+	0x09, 0xEA, //   Usage (Volume Decrement)
+	0x95, 0x03, //   Report Count (3)
+	0x81, 0x02, //   Input (Data, Variable, Absolute)
+	0x95, 0x04, //   Report Count (4)
+	0x81, 0x03, //   Input (Constant): padding
 	0xC0, // End Collection
 }
 
-var usages = map[string]uint16{"mute": 0xE2, "volup": 0xE9, "voldown": 0xEA}
+var keys = map[string]byte{"wake": 1 << 0, "mute": 1 << 1, "volup": 1 << 2, "voldown": 1 << 3}
 
 var mu sync.Mutex // one writer, one (re)link at a time
 
@@ -138,7 +149,7 @@ func link() error {
 				return fmt.Errorf("mkdir %s: %w", f, err)
 			}
 		}
-		for k, v := range map[string]string{"protocol": "0", "subclass": "0", "report_length": "2", "no_out_endpoint": "1"} {
+		for k, v := range map[string]string{"protocol": "0", "subclass": "0", "report_length": "1", "no_out_endpoint": "1"} {
 			if err := write(filepath.Join(f, k), v); err != nil {
 				return fmt.Errorf("%s: %w", k, err)
 			}
@@ -196,9 +207,9 @@ func device() (string, error) {
 }
 
 func press(key string, n int, gap time.Duration) (int, error) {
-	u, ok := usages[key]
+	bit, ok := keys[key]
 	if !ok {
-		return 0, fmt.Errorf("unknown key %q (voldown, volup, mute)", key)
+		return 0, fmt.Errorf("unknown key %q (voldown, volup, mute, wake)", key)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -222,11 +233,11 @@ func press(key string, n int, gap time.Duration) (int, error) {
 	defer f.Close()
 	done := 0
 	for i := 0; i < n; i++ {
-		if _, err := f.Write([]byte{byte(u), byte(u >> 8)}); err != nil {
+		if _, err := f.Write([]byte{bit}); err != nil {
 			return done, fmt.Errorf("press %d: %w", i+1, err)
 		}
 		time.Sleep(40 * time.Millisecond)
-		if _, err := f.Write([]byte{0, 0}); err != nil {
+		if _, err := f.Write([]byte{0}); err != nil {
 			return done, fmt.Errorf("release %d: %w", i+1, err)
 		}
 		done++
@@ -443,7 +454,7 @@ func serve(addr string) {
 func main() {
 	log.SetFlags(log.LstdFlags)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: jkconsumer serve [-listen addr] | press voldown|volup|mute [n] | down")
+		fmt.Fprintln(os.Stderr, "usage: jkconsumer serve [-listen addr] | press voldown|volup|mute|wake [n] | down")
 		os.Exit(2)
 	}
 	switch os.Args[1] {

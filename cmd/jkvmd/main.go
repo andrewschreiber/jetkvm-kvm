@@ -1,14 +1,16 @@
 // jkvmd: a JetKVM as a Mac's eye and hands, served on loopback HTTP.
 //
-// It holds ONE WebRTC session to the device (the device allows one: a new session, such as the
-// web UI or jkrpc, takes over and this one reconnects when it can). The H.264 video track is
+// It holds ONE WebRTC session to the device, and only on demand: the device allows one session AND one
+// login token (each login replaces it, web.go handleLogin), so a jkvmd that reconnected by itself threw
+// a person's browser out and logged it out. It connects at the first request, and after the session
+// ends (a browser took it, the device restarted) at the next one. The H.264 video track is
 // decoded by ffmpeg into one PNG that is overwritten a few times a second; keyboard and absolute
 // mouse go over the "rpc" data channel as the web UI sends them.
 //
 //	jkvmd -host 192.168.1.198 -password-file ~/.state/secrets/jetkvm-test.txt [-listen 127.0.0.1:8611]
 //
 //	GET  /frame.png[?fresh=1]      the latest frame; fresh=1 waits for one decoded after the request,
-//	                               and wakes a sleeping host first (wakeHost; -autowake=false to stop)
+//	                               and wakes a dark screen first (wakeHost and a Shift tap; -autowake=false to stop)
 //	GET  /state                    connection, frame size and age, the device's getVideoState
 //	POST /key?k=cmd+space          one combo (cmd ctrl alt shift + a key name or one character)
 //	POST /type                     the body as US-layout keystrokes
@@ -57,7 +59,7 @@ var (
 	listen   = flag.String("listen", "127.0.0.1:8611", "HTTP listen address (keep it loopback)")
 	frameDir = flag.String("dir", "", "where frame.png is written (default: a temp dir)")
 	fps      = flag.Float64("fps", 2, "frames per second written to frame.png")
-	autoWake = flag.Bool("autowake", true, "on /frame.png?fresh=1 with no video signal, send wakeHost (USB remote wakeup) and wait up to 25 s")
+	autoWake = flag.Bool("autowake", true, "on /frame.png?fresh=1 with no video signal, wake the host (USB remote wakeup, then a Shift tap) and wait up to 25 s")
 )
 
 type session struct {
@@ -78,6 +80,7 @@ var (
 	frameW  atomic.Int64
 	frameH  atomic.Int64
 	framePt string
+	lastUse atomic.Int64 // when the last HTTP request came in (Unix ns)
 )
 
 func main() {
@@ -116,19 +119,44 @@ func main() {
 	http.HandleFunc("/scroll", post(hScroll))
 	http.HandleFunc("/rpc", post(hRPC))
 	log.Printf("jkvmd: %s -> http://%s (frames in %s)", *host, *listen, *frameDir)
-	log.Fatal(http.ListenAndServe(*listen, nil))
+	log.Fatal(http.ListenAndServe(*listen, onDemand(http.DefaultServeMux)))
 }
 
 // ---- the session --------------------------------------------------------------------------
+
+// connectWait stays under the 5 s that reset-mac.sh and RigValet give GET /state.
+const connectWait = 4 * time.Second
+
+// onDemand notes the request, which lets connectLoop connect, and gives a missing session a moment to
+// come up. The handlers report "not connected" themselves when it does not.
+func onDemand(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastUse.Store(time.Now().UnixNano())
+		for t0 := time.Now(); cur.Load() == nil && time.Since(t0) < connectWait; {
+			time.Sleep(50 * time.Millisecond)
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func waitForUse(since time.Time) {
+	for lastUse.Load() <= since.UnixNano() {
+		time.Sleep(100 * time.Millisecond)
+	}
+}
 
 func connectLoop() {
 	// Back off on failure, doubling to 2 min: the device answers HTTP 429 to repeated logins, and a
 	// fixed short retry keeps it limited forever (2026-12-02).
 	wait := 3 * time.Second
+	ended := time.Now()
 	for {
+		waitForUse(ended)
+		_ = os.Remove(framePt) // the last session's picture: never serve it as this one's
 		s, err := connect()
 		if err != nil {
-			log.Printf("connect: %v (retry in %s)", err, wait)
+			ended = time.Now()
+			log.Printf("connect: %v (next try after %s, on a request)", err, wait)
 			time.Sleep(wait)
 			if wait *= 2; wait > 2*time.Minute {
 				wait = 2 * time.Minute
@@ -138,10 +166,10 @@ func connectLoop() {
 		wait = 3 * time.Second
 		cur.Store(s)
 		<-s.done
+		ended = time.Now()
 		cur.CompareAndSwap(s, nil)
 		s.close()
-		log.Printf("session ended; reconnecting")
-		time.Sleep(2 * time.Second)
+		log.Printf("session ended; the next request connects again")
 	}
 }
 
@@ -621,18 +649,30 @@ func videoReady() bool {
 	return json.Unmarshal(res, &v) == nil && v.Result.Ready
 }
 
+// wake lights a dark screen. The stock wakeHost (USB remote wakeup) ends a full sleep, but it does nothing
+// for a Mac that is awake with only its display off, and a pointer move is not reliable (2 of 3 failed): a
+// locked Mac turns its display off after 30 s, so one that restarts on its own has no signal from then on
+// (boldos-test1, 2026-12-24). A bare Shift lights it in about 1 s and types nothing. With our jkconsumer on
+// the JetKVM wakeHost does too; a stock JetKVM has only the Shift.
+func wake() {
+	_, _ = rpc("wakeHost", nil)
+	hidMu.Lock()
+	defer hidMu.Unlock()
+	_ = tap(modShift, 0)
+}
+
 func hFrame(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("fresh") == "1" {
 		t0 := time.Now()
 		wait := 6 * time.Second
-		// No HDMI signal = the Mac's idle sleep (pmset "Idle Sleep", 2026-12-05). A USB remote wakeup
-		// (wakeHost) wakes it in ~2 s; keys alone do not. Retry it every 5 s within the longer wait.
+		// No HDMI signal = the Mac sleeps or only its display does: wake() handles both. Retry it every
+		// 5 s within the longer wait.
 		// The first frames after the signal returns can still show the pre-sleep screen, so a woken
 		// request takes only a frame from 1.5 s after the device reports video ready.
 		waking, woke := false, time.Time{}
 		if *autoWake && cur.Load() != nil && !videoReady() {
-			log.Printf("frame: no video signal, sending wakeHost")
-			_, _ = rpc("wakeHost", nil)
+			log.Printf("frame: no video signal, waking the host")
+			wake()
 			waking, woke, wait = true, time.Now(), 25*time.Second
 		}
 		if s := cur.Load(); s != nil {
@@ -655,7 +695,7 @@ func hFrame(w http.ResponseWriter, r *http.Request) {
 						s.pli()
 					}
 				} else if time.Since(woke) > 5*time.Second {
-					_, _ = rpc("wakeHost", nil)
+					wake()
 					woke = time.Now()
 				}
 				time.Sleep(400 * time.Millisecond)

@@ -3,7 +3,8 @@
 # it its OWN macOS Local Network grant (a bare CLI is silently refused: no prompt, EHOSTUNREACH).
 #
 # The grant stores the designated requirement (identifier + team), not the binary hash, so a rebuild
-# signed the same way should keep it. First time: launch the app in the GUI session
+# signed the same way keeps it (seen 2026-12-24, macOS 27; on 2026-12-06 it did not). A new binary's first
+# connection is refused once ("no route to host"): after a deploy, ask GET /state twice. First time: launch the app in the GUI session
 # (cua-driver launch_app, or `open ~/Applications/jkvmd.app`) and click Allow on
 # "jkvmd would like to find devices on your local network".
 #
