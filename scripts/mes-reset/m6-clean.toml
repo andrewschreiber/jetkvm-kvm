@@ -1,0 +1,5 @@
+# The second, clean macOS on the test Mac (RigValet `target config --file`), applied as root once ssh is up.
+[setup]
+computer_name = "m6-clean"
+time_zone = "America/New_York"
+celebrate = false

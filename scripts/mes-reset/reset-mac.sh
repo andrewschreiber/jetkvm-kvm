@@ -28,6 +28,8 @@ set -euo pipefail
 
 # PROFILE: a file of KEY=value lines for one Mac, read before the defaults below. No secret in it.
 if [ -n "${PROFILE:-}" ]; then [ -f "$PROFILE" ] || { echo "no profile $PROFILE" >&2; exit 2; }; set -a; . "$PROFILE"; set +a; fi
+# NO_ERASE=1 in a profile: a Mac that holds another system too. Only Setup Assistant and what follows it can run.
+NO_ERASE=${NO_ERASE:-0}
 BOX=${BOX:-mes-m6}
 J=${J:-127.0.0.1:8611}
 OCR=${OCR:-$HOME/.cache/ocr}
@@ -62,6 +64,10 @@ FROM=erase; CHECK=
 case "${1:-}" in --from) FROM=$2 ;; --check) CHECK=1 ;; "") ;; *) echo "usage: reset-mac.sh [--from STEP | --check]"; exit 2 ;; esac
 say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { say "STOP: $*"; exit 1; }
+if [ "$NO_ERASE" != 0 ]; then
+  [ -z "${RESET_CONFIRM:-}" ] || die "$BOX: this profile never erases, and RESET_CONFIRM is set"
+  case "$FROM" in sa|desktop|wifi) ;; *) [ -n "$CHECK" ] || die "$BOX: this profile never erases: use --from sa (not $FROM)" ;; esac
+fi
 
 # ---- eyes and hands ----------------------------------------------------------------------------
 # A sleeping display (no_signal): Escape did not wake it; two Caps Lock taps (net zero) did (2026-12-06).
@@ -164,6 +170,7 @@ fi
 
 # ---- 1 erase (Erase Assistant; the admin sheet; two confirmations) ------------------------------
 if step erase; then
+  [ "$NO_ERASE" = 0 ] || die "$BOX: this profile never erases"
   [ "${RESET_CONFIRM:-}" = "erase-$BOX" ] || die "the erase needs RESET_CONFIRM=erase-$BOX"
   unlock
   # A Mes box shows Pair Phone as a FLOATING window at screen centre: it hides Erase Assistant's
@@ -197,8 +204,30 @@ if step activate; then
   mute
 fi
 
+# Two systems on one Mac (OTHER_SSH in the profile: the ssh alias of the other one): nothing may go into the
+# other one. Its own host key over ssh is the proof, so a missing key stops too; another host key is this one's.
+other_silent() { [ -n "${OTHER_SSH:-}" ] || return 0; local e k a
+  k=$(ssh -G "$OTHER_SSH" 2>/dev/null | awk '$1=="userknownhostsfile"{print $2}'); a=$(ssh -G "$OTHER_SSH" 2>/dev/null | awk '$1=="hostkeyalias"{x=$2} $1=="hostname"{h=$2} END{print x?x:h}')
+  ssh-keygen -F "$a" -f "${k/#\~/$HOME}" >/dev/null 2>&1 || die "$BOX: no host key is kept for the other system ($OTHER_SSH), so nothing can prove that it is off"
+  e=$(ssh -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=yes "$OTHER_SSH" true 2>&1 </dev/null) && die "$BOX: the other system ($OTHER_SSH) is running and answers ssh"
+  case "$e" in *"Permission denied"*) die "$BOX: the other system ($OTHER_SSH) is running (it refused the login)" ;; esac; return 0; }
+# not_the_other STEP: then the picture. Setup Assistant has no menus at the top left and no big clock; from `shell` on a desktop is right.
+not_the_other() { [ -n "${OTHER_SSH:-}" ] || return 0; local i
+  other_silent
+  local by_hand="Look which system it is; log in to the new one by hand, then resume with WALK_FROM=shell"
+  for i in 1 2 3 4 5; do frame && [ -s "$TMP/f.txt" ] && break; [ $i = 5 ] && die "$BOX: no text on the screen, so no proof of which system is up"; sleep 3; done
+  has "Enter Password" && die "$BOX: a lock screen is up. $by_hand"
+  awk '$4 > 60 && $5 ~ /^[0-9][0-9]?:[0-9][0-9]$/ {f=1} END {exit !f}' "$TMP/f.txt" && die "$BOX: a lock screen is up (its clock). $by_hand"
+  [ "$1" = shell ] || ! awk '$2 < 40 && $1 < 400 {f=1} END {exit !f}' "$TMP/f.txt" || die "$BOX: a desktop is up, not Setup Assistant. If it is the new system's: touch $RV_DATA/sa-played, then WALK_FROM=shell"
+  return 0; }
+
 # ---- 3 Setup Assistant (RigValet's walker, picture gate; 27.0's Wi-Fi re-ask walked here) -------
 if step sa; then
+  [ -x "$RV_BIN/rigvalet_headless" ] && [ -x "$RV_BIN/rigvalet_jk_engine" ] || die "no RigValet programs in $RV_BIN"
+  if [ -n "${OTHER_SSH:-}" ] && [ "${WALK_FROM:-sa}" != sa ]; then
+    [ -f "$RV_DATA/sa-played" ] || die "$BOX: WALK_FROM=$WALK_FROM, but Setup Assistant was not played with this profile. If the new system's desktop is up: touch $RV_DATA/sa-played"
+  fi
+  not_the_other "${WALK_FROM:-sa}"
   mute                     # again before the first spoken page (the walker's bring-up mutes too)
   export RIGVALET_DOOR=jetkvm RIGVALET_JK=$J RIGVALET_JK_CC=$CC RIGVALET_DATA_DIR=$RV_DATA RIGVALET_ENGINE=$RV_BIN/rigvalet_jk_engine
   [ "$SHELL_PHASE" = 1 ] && export RIGVALET_JK_NET=$JK_NET J JKSSH USBNET_IP
@@ -220,11 +249,13 @@ if step sa; then
   ok_line='\[ok\] sa.play'; [ "$SHELL_PHASE" = 1 ] && ok_line='"outcome":"done"'
   WALK_FROM=${WALK_FROM:-sa}   # shell: Setup Assistant is done, the Mac is at its desktop
   for lap in 1 2 3 4 5 6; do
+    [ $lap = 1 ] || not_the_other "$WALK_FROM"
     # From Hello/Language the picture names no page: play, don't locate. LOCATE=1: resume a Mac that is
     # already past them (the Hello keys must not go to a later page).
     loc=--locate; { [ $lap = 1 ] && [ "${LOCATE:-0}" != 1 ]; } || [ "$WALK_FROM" = shell ] && loc=
     "$B" cycle run --from "$WALK_FROM" --to shell $loc --target-os "$TARGET_OS" --target-hw apple_silicon --no-ethernet-confirmed --follow > "$RV_DATA/reset-sa-$lap.log" 2>&1 || true
     grep -q "$ok_line" "$RV_DATA/reset-sa-$lap.log" && { say "walker: Setup Assistant played to Welcome${SHELL_PHASE/1/, shell phase done}"; break; }
+    ! grep -q '\[ok\] sa.play' "$RV_DATA/reset-sa-$lap.log" || touch "$RV_DATA/sa-played"
     # SA is done but the shell phase failed: a new lap from sa would locate nothing, so go on at the desktop.
     # Seen 2026-12-23: the JetKVM was unreachable for 107 s just after its USB network came up, and the
     # walker's typing was lost. Wait until the link has been good for 15 s, close the Keyboard Setup
@@ -234,6 +265,7 @@ if step sa; then
       [ $shell_tries -le 2 ] || die "walker: Setup Assistant done, the shell phase failed 3 times ($RV_DATA/reset-sa-$lap.log)"
       say "walker: the shell phase failed; waiting for the JetKVM, then try $((shell_tries+1)) of 3"
       link_steady || die "the JetKVM did not come back in 5 min"
+      not_the_other shell
       quit_keyboard_setup
       continue
     fi
@@ -270,6 +302,7 @@ fi
 tssh() { local a=$1; shift; ssh -i "$RV_DATA/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \
            -o HostKeyAlias="$BOX" -o UserKnownHostsFile="$RV_DATA/known_hosts" -o StrictHostKeyChecking=accept-new "$ACCOUNT@$a" "$@"; }
 if step wifi && [ "$SHELL_PHASE" = 1 ]; then
+  other_silent             # else accept-new below could keep the other system's host key under this name
   tssh "$USBNET_IP" true || die "no ssh to $ACCOUNT@$USBNET_IP"
   out=$({ tr -d '\n' < "$ADMIN_PW_FILE"; printf '\nwifi-follows-7f3c\n'
           node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1]));process.stdout.write(j.ssid+"\n"+j.password+"\n")' "$WIFI_JSON"
